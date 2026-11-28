@@ -13,6 +13,10 @@ class ArgumentQualityEvaluator(TrajectoryJudgeEvaluator):
 
     key = "argument_quality"
     prompt_version = "v2"
+    question = (
+        "Are the arguments supported by the conversation: the order and items the customer "
+        "meant, no invented ids?"
+    )
 
 
 __all__ = ["ArgumentQualityEvaluator"]

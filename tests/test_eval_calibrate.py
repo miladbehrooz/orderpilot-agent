@@ -7,7 +7,7 @@ the experiment read are mocked at their edges.
 import asyncio
 import json
 from collections.abc import AsyncIterator
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 from uuid import uuid4
 
@@ -23,13 +23,14 @@ from pytest_mock import MockerFixture, MockType
 from evals import calibrate as calibrate_module
 from evals.calibration import stored as stored_module
 from evals.calibration.grading import grade_items
-from evals.calibration.labels import LabelledTurn
+from evals.calibration.labels import Label, LabelledTurn
 from evals.calibration.stored import StoredExperiment, StoredTurn, load_experiment
 from evals.errors import EvalSetupError
 from evals.evaluators import ArgumentQualityEvaluator, JudgeVerdict, Turn
 from evals.evaluators import factory as factory_module
 from evals.evaluators.judges import llm_judge as llm_judge_module
 from evals.evaluators.judges import trajectory_judge as trajectory_judge_module
+from evals.evaluators.judges.contract import contract_fingerprint
 from tests.eval_runs import ExampleFactory, RunFactory
 from tests.stubs import StubRepository
 
@@ -72,18 +73,19 @@ def trajectory_judge_fn(mocker: MockerFixture) -> MockType:
     return judge
 
 
-def _item(labels: dict[str, bool], item_id: str = "P3-01+swap_order_id") -> LabelledTurn:
-    """Build a labelled item on a minimal turn.
+def _item(labels: dict[str, bool], item_id: str = "P3-01#a1b2+swap_order_id") -> LabelledTurn:
+    """Build a built item on a minimal turn.
 
     Args:
-        labels: Its labels.
+        labels: Its verdicts, all with source ``built``.
         item_id: Its id.
 
     Returns:
         The item.
     """
     turn = Turn("Can I return order 7?", "Yes.", ({"role": "user", "content": "q"},))
-    return LabelledTurn(item_id, item_id[:5], "built", turn, labels)
+    built = {metric: Label(value, "built") for metric, value in labels.items()}
+    return LabelledTurn(item_id, item_id[:5], "run-1", turn, built)
 
 
 def test_grade_items_asks_only_labelled_metrics_with_a_judge(
@@ -102,6 +104,7 @@ def test_grade_items_asks_only_labelled_metrics_with_a_judge(
     item = _item({"argument_quality": False, "tool_selection": True})
     (grade,) = grade_items([item], {"argument_quality": judge}, repeats=3)
     assert (grade.metric, grade.label, grade.verdicts) == ("argument_quality", False, (False,) * 3)
+    assert (grade.run_id, grade.source, grade.silver) == ("run-1", "built", None)
     assert grade.reasonings == ("Wrong id.",) * 3
     assert trajectory_judge_fn.call_count == 3
     assert trajectory_judge_fn.call_args.kwargs["outputs"] == list(item.turn.messages)
@@ -173,8 +176,11 @@ def test_load_experiment_reads_turns_and_feedback_and_skips_errored_runs(
     Args:
         mocker: Pytest-mock fixture.
     """
+    started = datetime(2026, 11, 20, 9, 30, tzinfo=UTC)
     good = QueryRun(
         id="run-1",
+        project_id="project-1",
+        start_time=started,
         outputs={"answer": "Yes.", "messages": [{"role": "user", "content": "q"}]},
         feedback_stats={
             "tool_correctness": FeedbackStats(avg=1.0),
@@ -184,17 +190,24 @@ def test_load_experiment_reads_turns_and_feedback_and_skips_errored_runs(
     failed = QueryRun(id="run-2", error="RecursionError", outputs=None)
     rows = [_row([good, failed])]
     mocker.patch.object(stored_module, "_examples_with_runs", autospec=True, return_value=rows)
-    client = _client(mocker, {"reference_now": "2026-11-12T00:00:00+00:00"})
+    client = _client(
+        mocker,
+        {"reference_now": "2026-11-12T00:00:00+00:00", "agent_contract_sha": "0123456789ab"},
+    )
 
     experiment = load_experiment(client, "exp")
 
-    assert experiment.reference_now == "2026-11-12T00:00:00+00:00"
+    assert (experiment.reference_now, experiment.contract_sha) == (
+        "2026-11-12T00:00:00+00:00",
+        "0123456789ab",
+    )
     (stored,) = experiment.turns
     assert (stored.case_id, stored.run_id, dict(stored.feedback)) == (
         "P3-01",
         "run-1",
         {"tool_correctness": 1.0},
     )
+    assert (stored.project_id, stored.start_time) == ("project-1", started)
     assert (stored.turn.question, stored.turn.answer) == ("Can I return order 7?", "Yes.")
     assert stored.turn.reference == rows[0].outputs
 
@@ -239,7 +252,13 @@ def test_examples_with_runs_selects_outputs_errors_and_feedback(
     args, kwargs = client.datasets.experiment_runs.query.call_args
     assert args == (str(dataset_id),)
     assert kwargs["experiment_ids"] == [str(experiment_id)]
-    assert set(kwargs["selects"]) >= {"OUTPUTS", "ERROR", "FEEDBACK_STATS"}
+    assert set(kwargs["selects"]) >= {
+        "OUTPUTS",
+        "ERROR",
+        "FEEDBACK_STATS",
+        "START_TIME",
+        "PROJECT_ID",
+    }
 
 
 def test_parse_args_wants_an_odd_number_of_repeats() -> None:
@@ -261,11 +280,14 @@ def test_judge_metrics_default_to_every_judge_and_refuse_code_metrics() -> None:
         calibrate_module.judge_metrics(["tool_correctness"])
 
 
-def _experiment(reference_now: str = "2026-11-12T00:00:00+00:00") -> StoredExperiment:
+def _experiment(
+    reference_now: str = "2026-11-12T00:00:00+00:00", contract_sha: str | None = None
+) -> StoredExperiment:
     """Return a stored experiment with one passing P3-style run.
 
     Args:
         reference_now: TODAY of its database.
+        contract_sha: Fingerprint of the contract it ran under.
 
     Returns:
         The experiment.
@@ -299,7 +321,9 @@ def _experiment(reference_now: str = "2026-11-12T00:00:00+00:00") -> StoredExper
     stored = StoredTurn(
         case_id="P3-01", run_id="019a1f08-0b2c-7d3e-8f40-a1b2c3d4e5f6", turn=turn, feedback=feedback
     )
-    return StoredExperiment(name="exp", reference_now=reference_now, turns=(stored,))
+    return StoredExperiment(
+        name="exp", reference_now=reference_now, turns=(stored,), contract_sha=contract_sha
+    )
 
 
 def test_labelled_items_refuse_another_database_build(stub_repo: StubRepository) -> None:
@@ -309,7 +333,9 @@ def test_labelled_items_refuse_another_database_build(stub_repo: StubRepository)
         stub_repo: Stub repository with TODAY 2026-11-12.
     """
     with pytest.raises(EvalSetupError, match="reference_now"):
-        calibrate_module.labelled_items(_experiment("2026-10-01T00:00:00+00:00"), stub_repo)
+        calibrate_module.labelled_items(
+            _experiment("2026-10-01T00:00:00+00:00"), stub_repo, ["tool_selection"]
+        )
 
 
 def test_labelled_items_are_silver_then_built(stub_repo: StubRepository) -> None:
@@ -318,14 +344,43 @@ def test_labelled_items_are_silver_then_built(stub_repo: StubRepository) -> None
     Args:
         stub_repo: Stub repository with TODAY 2026-11-12.
     """
-    ids = [item.item_id for item in calibrate_module.labelled_items(_experiment(), stub_repo)]
-    assert ids == [
+    items = calibrate_module.labelled_items(_experiment(), stub_repo, ["tool_selection"])
+    assert [item.item_id for item in items] == [
         "P3-01#a1b2c3d4e5f6",
-        "P3-01+drop_eligibility_call",
-        "P3-01+swap_order_id",
-        "P3-01+repeat_call",
-        "P3-01+contradict_decision",
+        "P3-01#a1b2c3d4e5f6+drop_eligibility_call",
+        "P3-01#a1b2c3d4e5f6+swap_order_id",
+        "P3-01#a1b2c3d4e5f6+repeat_call",
+        "P3-01#a1b2c3d4e5f6+contradict_decision",
     ]
+
+
+@pytest.mark.parametrize("recorded", [None, "000000000000"])
+def test_changed_contract_warns(
+    mocker: MockerFixture, stub_repo: StubRepository, recorded: str | None
+) -> None:
+    """A run made under another contract, or an unrecorded one, is graded with a warning.
+
+    Args:
+        mocker: Pytest-mock fixture.
+        stub_repo: Stub repository with TODAY 2026-11-12.
+        recorded: The contract fingerprint the experiment recorded.
+    """
+    logger = mocker.patch.object(calibrate_module, "logger", autospec=True)
+    calibrate_module.labelled_items(_experiment(contract_sha=recorded), stub_repo, [])
+    logger.warning.assert_called_once()
+
+
+def test_same_contract_does_not_warn(mocker: MockerFixture, stub_repo: StubRepository) -> None:
+    """A run made under today's contract needs no warning.
+
+    Args:
+        mocker: Pytest-mock fixture.
+        stub_repo: Stub repository with TODAY 2026-11-12.
+    """
+    logger = mocker.patch.object(calibrate_module, "logger", autospec=True)
+    experiment = _experiment(contract_sha=contract_fingerprint(stub_repo))
+    calibrate_module.labelled_items(experiment, stub_repo, [])
+    logger.warning.assert_not_called()
 
 
 @pytest.fixture

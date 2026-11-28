@@ -3,14 +3,16 @@
 import json
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field
-from typing import Any, Literal
+from pathlib import Path
+from typing import Any, Literal, get_args
 
 from evals.calibration.grading import Grade
-from evals.calibration.labels import LabelledTurn
+from evals.calibration.labels import LabelledTurn, LabelSource
 from evals.calibration.stats import cohen_kappa, kappa_interval, wilson
+from evals.errors import EvalSetupError
 
-ReportSource = Literal["silver", "built", "all"]
-"""Which grades a row covers: one label source, or both."""
+ReportSource = Literal["silver", "built", "human", "all"]
+"""Which grades a row covers: one label source, or all of them."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -86,6 +88,22 @@ class Agreement:
 
 
 @dataclass(frozen=True, slots=True)
+class SilverReview:
+    """How the silver labels of one metric held up under human review.
+
+    Attributes:
+        metric: Judge metric.
+        reviewed: Items with both a silver and a human label.
+        overturned: Items whose human label differs from their silver label, i.e. where
+            the reference was wrong.
+    """
+
+    metric: str
+    reviewed: int
+    overturned: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class CalibrationReport:
     """The result of one calibration run.
 
@@ -95,6 +113,7 @@ class CalibrationReport:
         prompt_versions: Prompt version of each graded judge metric.
         repeats: Verdicts per item and metric.
         agreements: One row per metric and label source with grades.
+        silver_reviews: One per metric with human-reviewed silver labels.
         grades: Every grade, for ``--out`` and for review.
     """
 
@@ -103,6 +122,7 @@ class CalibrationReport:
     prompt_versions: Mapping[str, str]
     repeats: int
     agreements: tuple[Agreement, ...]
+    silver_reviews: tuple[SilverReview, ...]
     grades: tuple[Grade, ...] = field(repr=False)
 
     @property
@@ -110,11 +130,12 @@ class CalibrationReport:
         """Return the complete grades whose majority verdict differs from the label.
 
         Returns:
-            Those grades, built failures first (a missed built failure is a rubric gap; a
-            silver disagreement may be the label's fault).
+            Those grades: built failures first (a miss is a rubric gap), then human labels
+            (a judge error), then silver labels (which may be the label's fault).
         """
+        order: dict[LabelSource, int] = {"built": 0, "human": 1, "silver": 2}
         missed = [g for g in self.grades if g.complete and not g.agrees]
-        return sorted(missed, key=lambda g: (g.source != "built", g.metric, g.item_id))
+        return sorted(missed, key=lambda g: (order[g.source], g.metric, g.item_id))
 
     def to_json(self) -> str:
         """Serialise the whole report, every grade included.
@@ -161,6 +182,21 @@ def agreement(grades: Sequence[Grade], metric: str, source: ReportSource) -> Agr
     )
 
 
+def silver_review(grades: Sequence[Grade], metric: str) -> SilverReview:
+    """Count the silver labels of one metric that a human checked, and those overturned.
+
+    Args:
+        grades: Grades of any metrics and sources.
+        metric: The judge metric.
+
+    Returns:
+        The review, from the human grades that kept the silver label they replaced.
+    """
+    reviewed = [g for g in grades if g.metric == metric and g.silver is not None]
+    overturned = tuple(g.item_id for g in reviewed if g.silver != g.label)
+    return SilverReview(metric=metric, reviewed=len(reviewed), overturned=overturned)
+
+
 def summarize(
     grades: Sequence[Grade],
     *,
@@ -169,7 +205,7 @@ def summarize(
     prompt_versions: Mapping[str, str],
     repeats: int,
 ) -> CalibrationReport:
-    """Build the report: per metric, one row per label source and one over both.
+    """Build the report: per metric, one row per label source and one over all of them.
 
     Args:
         grades: Every grade.
@@ -179,23 +215,68 @@ def summarize(
         repeats: Verdicts per item and metric.
 
     Returns:
-        The report. A source without grades for a metric gets no row.
+        The report. A source without grades for a metric gets no row, and a metric without
+        reviewed silver labels gets no silver review.
     """
-    sources: tuple[ReportSource, ...] = ("silver", "built", "all")
     rows = [
         agreement(grades, metric, source)
         for metric in prompt_versions
-        for source in sources
+        for source in get_args(ReportSource)
         if any(g.metric == metric and source in ("all", g.source) for g in grades)
     ]
+    reviews = [silver_review(grades, metric) for metric in prompt_versions]
     return CalibrationReport(
         experiment=experiment,
         judge=judge,
         prompt_versions=prompt_versions,
         repeats=repeats,
         agreements=tuple(rows),
+        silver_reviews=tuple(r for r in reviews if r.reviewed),
         grades=tuple(grades),
     )
+
+
+@dataclass(frozen=True, slots=True)
+class SavedReport:
+    """The parts of a report written with ``--out`` that labelling needs.
+
+    Attributes:
+        experiment: The stored experiment that was graded.
+        metrics: The graded judge metrics, in report order.
+        grades: Every grade.
+    """
+
+    experiment: str
+    metrics: tuple[str, ...]
+    grades: tuple[Grade, ...]
+
+
+def load_report(path: Path) -> SavedReport:
+    """Read a report that ``calibrate --out`` wrote.
+
+    Args:
+        path: The JSON file.
+
+    Returns:
+        Its experiment, metrics and grades.
+
+    Raises:
+        EvalSetupError: If the file is not a calibration report, or was written by an
+            older version that didn't record each grade's run.
+    """
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        grades = tuple(
+            Grade(**{**g, "verdicts": tuple(g["verdicts"]), "reasonings": tuple(g["reasonings"])})
+            for g in data["grades"]
+        )
+        return SavedReport(
+            experiment=data["experiment"], metrics=tuple(data["prompt_versions"]), grades=grades
+        )
+    except (ValueError, KeyError, TypeError) as err:
+        raise EvalSetupError(
+            f"{path} is not a calibration report of this version; run calibrate --out again"
+        ) from err
 
 
 def format_report(report: CalibrationReport, reasoning_chars: int = 400) -> str:
@@ -230,6 +311,15 @@ def format_report(report: CalibrationReport, reasoning_chars: int = 400) -> str:
             f"{flips:>6} {a.errors:>6}"
         )
 
+    if report.silver_reviews:
+        lines += ["", "Silver labels checked by a human:"]
+    for review in report.silver_reviews:
+        overturned = f": {', '.join(review.overturned)}" if review.overturned else ""
+        lines.append(
+            f"- {review.metric}: {review.reviewed} reviewed, "
+            f"{len(review.overturned)} overturned{overturned}"
+        )
+
     disagreements = report.disagreements
     lines += ["", f"Disagreements ({len(disagreements)}):"]
     for g in disagreements:
@@ -259,8 +349,12 @@ def format_counts(items: Sequence[LabelledTurn], metrics: Sequence[str], repeats
     lines = [header, "-" * len(header)]
     calls = 0
     for metric in metrics:
-        for source in ("silver", "built"):
-            labels = [i.labels[metric] for i in items if i.source == source and metric in i.labels]
+        for source in get_args(LabelSource):
+            labels = [
+                i.labels[metric].value
+                for i in items
+                if metric in i.labels and i.labels[metric].source == source
+            ]
             if labels:
                 calls += len(labels) * repeats
                 lines.append(
@@ -305,8 +399,12 @@ __all__ = [
     "CalibrationReport",
     "Rate",
     "ReportSource",
+    "SavedReport",
+    "SilverReview",
     "agreement",
     "format_counts",
     "format_report",
+    "load_report",
+    "silver_review",
     "summarize",
 ]

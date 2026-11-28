@@ -44,10 +44,13 @@ class LLMJudgeEvaluator(Evaluator):
     Attributes:
         prompt_version: Version of the judge prompt (see ``evals/prompts.py``), recorded in
             results and experiment metadata. The prompt text is looked up from it.
+        question: The metric's one-line question, as in ``docs/metrics.md``. Annotators
+            are shown it when they label runs for this metric.
         today: ``reference_now`` as an ISO date, the ``{today}`` placeholder of the prompt.
     """
 
     prompt_version: ClassVar[str]
+    question: ClassVar[str]
 
     def __init__(self, judge: BaseChatModel, reference_now: datetime) -> None:
         super().__init__()

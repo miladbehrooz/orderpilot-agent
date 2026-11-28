@@ -4,6 +4,7 @@ Built from the agent's real system prompt and tool schemas, so the judges can ne
 against rules that have drifted from the ones the agent was given.
 """
 
+import hashlib
 import json
 from typing import Any
 
@@ -33,6 +34,21 @@ def agent_contract(repo: OrderRepository) -> str:
     )
 
 
+def contract_fingerprint(repo: OrderRepository) -> str:
+    """Return a short fingerprint of the agent's contract.
+
+    Experiments record it, so calibration can warn when a stored run was made under other
+    rules or tools than the contract the judges are now given.
+
+    Args:
+        repo: Repository on the database under test.
+
+    Returns:
+        The first 12 hex digits of the contract's SHA-256.
+    """
+    return hashlib.sha256(agent_contract(repo).encode("utf-8")).hexdigest()[:12]
+
+
 def _describe_tool(function: dict[str, Any]) -> str:
     """Describe one tool for the judge.
 
@@ -46,4 +62,4 @@ def _describe_tool(function: dict[str, Any]) -> str:
     return f"## {function['name']}\n{function.get('description', '')}\nParameters: {params}"
 
 
-__all__ = ["agent_contract"]
+__all__ = ["agent_contract", "contract_fingerprint"]

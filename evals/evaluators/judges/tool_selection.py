@@ -13,6 +13,10 @@ class ToolSelectionEvaluator(TrajectoryJudgeEvaluator):
 
     key = "tool_selection"
     prompt_version = "v1"
+    question = (
+        "Were suitable tools called in a sensible order, and was none skipped that the answer "
+        "relies on?"
+    )
 
 
 __all__ = ["ToolSelectionEvaluator"]

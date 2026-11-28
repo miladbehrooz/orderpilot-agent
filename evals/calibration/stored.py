@@ -9,6 +9,7 @@ the sync ``Client``, so it runs in :func:`asyncio.run`.
 import asyncio
 from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any, cast
 from uuid import UUID
 
@@ -28,12 +29,17 @@ class StoredTurn:
         run_id: The LangSmith run.
         turn: The run's turn.
         feedback: Feedback key to its score on this run, e.g. ``{"tool_correctness": 1.0}``.
+        project_id: The experiment (tracing project) the run was logged to.
+        start_time: When the run started. With ``project_id`` it lets an annotation queue
+            find the run without a second lookup.
     """
 
     case_id: str
     run_id: str
     turn: Turn
     feedback: Mapping[str, float]
+    project_id: str | None = None
+    start_time: datetime | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -46,11 +52,15 @@ class StoredExperiment:
             ``None`` if it has none.
         turns: Its runs that did not error, grouped by example in the order LangSmith
             returns them.
+        contract_sha: Fingerprint of the agent's contract it ran under
+            (``agent_contract_sha`` in its metadata), or ``None`` for experiments recorded
+            before it was kept.
     """
 
     name: str
     reference_now: str | None
     turns: tuple[StoredTurn, ...]
+    contract_sha: str | None = None
 
 
 def load_experiment(client: Client, name: str) -> StoredExperiment:
@@ -77,7 +87,12 @@ def load_experiment(client: Client, name: str) -> StoredExperiment:
     metadata = (project.extra or {}).get("metadata", {})
     rows = asyncio.run(_examples_with_runs(client, project.reference_dataset_id, project.id))
     turns = tuple(turn for row in rows for turn in _stored_turns(row))
-    return StoredExperiment(name=name, reference_now=metadata.get("reference_now"), turns=turns)
+    return StoredExperiment(
+        name=name,
+        reference_now=metadata.get("reference_now"),
+        turns=turns,
+        contract_sha=metadata.get("agent_contract_sha"),
+    )
 
 
 async def _examples_with_runs(client: Client, dataset_id: UUID, experiment_id: UUID) -> list[Any]:
@@ -94,7 +109,7 @@ async def _examples_with_runs(client: Client, dataset_id: UUID, experiment_id: U
     pages = client.datasets.experiment_runs.query(
         str(dataset_id),
         experiment_ids=[str(experiment_id)],
-        selects=["ID", "OUTPUTS", "ERROR", "FEEDBACK_STATS"],
+        selects=["ID", "OUTPUTS", "ERROR", "FEEDBACK_STATS", "START_TIME", "PROJECT_ID"],
         page_size=100,
     )
     return [row async for row in pages]
@@ -130,7 +145,14 @@ def _stored_turns(row: Any) -> list[StoredTurn]:
             if stats.avg is not None
         }
         stored.append(
-            StoredTurn(case_id=metadata["case_id"], run_id=run.id, turn=turn, feedback=feedback)
+            StoredTurn(
+                case_id=metadata["case_id"],
+                run_id=run.id,
+                turn=turn,
+                feedback=feedback,
+                project_id=run.project_id,
+                start_time=run.start_time,
+            )
         )
     return stored
 

@@ -14,6 +14,7 @@ class TrajectoryEfficiencyEvaluator(TrajectoryJudgeEvaluator):
 
     key = "trajectory_efficiency"
     prompt_version = "v2"
+    question = "Were redundant or unnecessary calls avoided?"
 
 
 __all__ = ["TrajectoryEfficiencyEvaluator"]
