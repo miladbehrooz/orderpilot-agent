@@ -137,5 +137,25 @@ class EvaluatorFactory:
                 versions[name] = evaluator_cls.prompt_version
         return versions
 
+    @classmethod
+    def questions(cls, metrics: Sequence[str]) -> dict[str, str]:
+        """Return the question of each selected judge metric, as annotators are shown it.
+
+        Args:
+            metrics: Metric names.
+
+        Returns:
+            ``{metric: question}`` for the LLM-judge metrics among ``metrics``.
+
+        Raises:
+            EvalSetupError: If a metric is unknown.
+        """
+        questions: dict[str, str] = {}
+        for name in metrics:
+            evaluator_cls = cls._lookup(name)
+            if issubclass(evaluator_cls, LLMJudgeEvaluator):
+                questions[name] = evaluator_cls.question
+        return questions
+
 
 __all__ = ["EvaluatorFactory"]

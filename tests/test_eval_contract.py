@@ -1,6 +1,8 @@
 """The agent's contract given to the trajectory judges, built from the real prompt and tools."""
 
-from evals.evaluators.judges.contract import agent_contract
+from datetime import timedelta
+
+from evals.evaluators.judges.contract import agent_contract, contract_fingerprint
 from orderpilot.tools import build_tools
 from tests.stubs import StubRepository
 
@@ -26,3 +28,18 @@ def test_contract_leaves_out_injected_arguments(stub_repo: StubRepository) -> No
         stub_repo: Repository on the test shop.
     """
     assert '"runtime"' not in agent_contract(stub_repo)
+
+
+def test_contract_fingerprint_is_stable_and_follows_the_contract(
+    stub_repo: StubRepository,
+) -> None:
+    """The same contract gives the same 12-digit fingerprint; another TODAY changes it.
+
+    Args:
+        stub_repo: Repository on the test shop.
+    """
+    fingerprint = contract_fingerprint(stub_repo)
+    assert len(fingerprint) == 12
+    assert fingerprint == contract_fingerprint(stub_repo)
+    later = StubRepository([], stub_repo.reference_now() + timedelta(days=1))
+    assert contract_fingerprint(later) != fingerprint

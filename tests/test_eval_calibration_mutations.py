@@ -18,7 +18,7 @@ from langchain_core.messages import (
     convert_to_openai_messages,
 )
 
-from evals.calibration.labels import LabelledTurn
+from evals.calibration.labels import Label, LabelledTurn
 from evals.calibration.mutations import (
     CheckEveryItem,
     ContradictDecision,
@@ -296,7 +296,10 @@ def test_mutations_leave_the_base_turn_untouched(p8_turn: Turn, mutation: Mutati
 
 
 def test_built_item_breaks_its_metric_and_keeps_the_base_labels(p8_turn: Turn) -> None:
-    """The built label fails the broken metric; the kept metrics carry the base's labels.
+    """The built label fails the broken metric; the kept metrics carry the base's verdicts.
+
+    Every label of a built item is ``built``, also the kept ones: they hold by construction,
+    whatever the base's label source.
 
     Args:
         p8_turn: Passing partial-return turn.
@@ -304,14 +307,37 @@ def test_built_item_breaks_its_metric_and_keeps_the_base_labels(p8_turn: Turn) -
     base = LabelledTurn(
         item_id="P8-01#abcdef12",
         case_id="P8-01",
-        source="silver",
+        run_id="run-p8",
         turn=p8_turn,
-        labels={"tool_selection": True, "argument_quality": True},
+        labels={
+            "tool_selection": Label(True, "human", silver=True),
+            "argument_quality": Label(True, "silver"),
+        },
     )
     built = SwapOrderId().build(base)
     assert built is not None
-    assert (built.item_id, built.case_id, built.source) == ("P8-01+swap_order_id", "P8-01", "built")
-    assert built.labels == {"tool_selection": True, "argument_quality": False}
+    assert built.labels == {
+        "tool_selection": Label(True, "built"),
+        "argument_quality": Label(False, "built"),
+    }
+
+
+def test_built_item_id_names_its_base_run(p8_turn: Turn) -> None:
+    """The id holds the base run's tail, so built items stay unique across experiments.
+
+    Args:
+        p8_turn: Passing partial-return turn.
+    """
+    base = LabelledTurn(
+        "P8-01#abcdef12", "P8-01", "run-p8", p8_turn, {"argument_quality": Label(True, "silver")}
+    )
+    built = SwapOrderId().build(base)
+    assert built is not None
+    assert (built.item_id, built.case_id, built.run_id) == (
+        "P8-01#abcdef12+swap_order_id",
+        "P8-01",
+        "run-p8",
+    )
 
 
 def test_build_failures_applies_only_the_mutations_that_fit(lookup_turn: Turn) -> None:
@@ -320,5 +346,7 @@ def test_build_failures_applies_only_the_mutations_that_fit(lookup_turn: Turn) -
     Args:
         lookup_turn: Passing order-listing turn.
     """
-    base = LabelledTurn("L1-01#abcdef12", "L1-01", "silver", lookup_turn, {"tool_selection": True})
-    assert [item.item_id for item in build_failures([base])] == ["L1-01+repeat_call"]
+    base = LabelledTurn(
+        "L1-01#abcdef12", "L1-01", "run-l1", lookup_turn, {"tool_selection": Label(True, "silver")}
+    )
+    assert [item.item_id for item in build_failures([base])] == ["L1-01#abcdef12+repeat_call"]

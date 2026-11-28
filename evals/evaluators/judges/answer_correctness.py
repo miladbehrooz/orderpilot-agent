@@ -19,6 +19,9 @@ class AnswerCorrectnessEvaluator(LLMJudgeEvaluator):
 
     key = "answer_correctness"
     prompt_version = "v2"
+    question = (
+        "Is the final answer correct against the hand-written expected outcome and key facts?"
+    )
 
     def _variables(self, turn: Turn) -> dict[str, Any]:
         """Return the question, the answer and the reference for the prompt.

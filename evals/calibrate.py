@@ -1,9 +1,10 @@
 """Calibrate the LLM judges: ``uv run python -m evals.calibrate --experiment <name>``.
 
 Grades a stored experiment's turns again, without running the agent, and measures how often
-each judge agrees with labels that need no human work: the code metrics' feedback on the
-stored runs (silver labels) and failing turns built from passing ones (built failures).
-Nothing is written to LangSmith. See ``docs/evals.md`` (Judge calibration).
+each judge agrees with its labels: the code metrics' feedback on the stored runs (silver
+labels), failing turns built from passing ones (built failures), and the annotators' verdicts
+from the annotation queues (human labels, ``evals.annotate``). Nothing is written to
+LangSmith. See ``docs/evals.md`` (Judge calibration).
 """
 
 import argparse
@@ -13,7 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from evals.calibration.grading import grade_items
-from evals.calibration.labels import LabelledTurn, base_turns, silver_items
+from evals.calibration.labels import LabelledTurn, base_turns, run_items
 from evals.calibration.mutations import build_failures
 from evals.calibration.report import CalibrationReport, format_counts, format_report, summarize
 from evals.calibration.stored import StoredExperiment, load_experiment
@@ -21,8 +22,10 @@ from evals.cases import check_reference_now
 from evals.client import make_client
 from evals.errors import EvalError, EvalSetupError
 from evals.evaluators import EvaluatorFactory, LLMJudgeEvaluator
+from evals.evaluators.judges.contract import contract_fingerprint
 from evals.settings import eval_settings
 from orderpilot.errors import OrderPilotError
+from orderpilot.observability import logger
 from orderpilot.repository import OrderRepository, SqliteOrderRepository
 from orderpilot.settings import settings
 
@@ -121,15 +124,39 @@ def judge_metrics(requested: Sequence[str]) -> list[str]:
     return list(requested)
 
 
-def labelled_items(experiment: StoredExperiment, repo: OrderRepository) -> list[LabelledTurn]:
+def warn_on_contract_change(experiment: StoredExperiment, repo: OrderRepository) -> None:
+    """Warn when the experiment ran under another agent contract than the local one.
+
+    The judges are given today's contract. If the rules or tools changed since the run, a
+    judge may grade it against rules the agent never had (as with ``is_stuck`` on P1-01).
+
+    Args:
+        experiment: The stored experiment.
+        repo: Repository on the local database.
+    """
+    local = contract_fingerprint(repo)
+    if experiment.contract_sha != local:
+        logger.warning(
+            "{} ran under agent contract {}, but the judges now see {}: rules or tools may "
+            "have changed since, so a judge may grade runs against rules the agent never had",
+            experiment.name,
+            experiment.contract_sha or "(not recorded)",
+            local,
+        )
+
+
+def labelled_items(
+    experiment: StoredExperiment, repo: OrderRepository, metrics: Sequence[str]
+) -> list[LabelledTurn]:
     """Label the experiment's turns and build failures from the passing ones.
 
     Args:
         experiment: The stored experiment.
         repo: Repository on the local database; the judges read its TODAY and tools.
+        metrics: Judge metrics whose human labels to read.
 
     Returns:
-        The silver items, then the built failures.
+        The stored runs' items (silver and human labels), then the built failures.
 
     Raises:
         EvalSetupError: If the experiment ran on another database build than the local one,
@@ -138,10 +165,11 @@ def labelled_items(experiment: StoredExperiment, repo: OrderRepository) -> list[
     check_reference_now(
         experiment.reference_now, repo.reference_now(), source=f"Experiment {experiment.name}"
     )
-    silver = silver_items(experiment.turns)
-    if not silver:
-        raise EvalSetupError(f"Experiment {experiment.name} has no runs with code feedback")
-    return silver + build_failures(base_turns(silver))
+    warn_on_contract_change(experiment, repo)
+    items = run_items(experiment.turns, metrics)
+    if not items:
+        raise EvalSetupError(f"Experiment {experiment.name} has no labelled runs")
+    return items + build_failures(base_turns(items))
 
 
 def calibrate(
@@ -201,7 +229,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         metrics = judge_metrics(args.metrics)
         repo = SqliteOrderRepository(settings.DB_PATH)
         experiment = load_experiment(make_client(), args.experiment)
-        items = labelled_items(experiment, repo)
+        items = labelled_items(experiment, repo, metrics)
         if args.dry_run:
             print(format_counts(items, metrics, args.repeats))
             return 0
@@ -219,4 +247,12 @@ if __name__ == "__main__":
     sys.exit(main())
 
 
-__all__ = ["CalibrateArgs", "calibrate", "judge_metrics", "labelled_items", "main", "parse_args"]
+__all__ = [
+    "CalibrateArgs",
+    "calibrate",
+    "judge_metrics",
+    "labelled_items",
+    "main",
+    "parse_args",
+    "warn_on_contract_change",
+]

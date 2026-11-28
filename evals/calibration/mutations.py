@@ -12,7 +12,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import replace
 from typing import Any, ClassVar
 
-from evals.calibration.labels import LabelledTurn
+from evals.calibration.labels import Label, LabelledTurn
 from evals.evaluators.turn import Turn
 
 Message = dict[str, Any]
@@ -61,18 +61,24 @@ class Mutation(ABC):
             base: A labelled turn that passes every label (``labels.base_turns``).
 
         Returns:
-            The built item, labelled ``False`` on :attr:`breaks` and with the base's labels
-            on :attr:`keeps`; ``None`` if the change doesn't apply to this turn.
+            The built item, labelled ``False`` on :attr:`breaks` and with the base's verdicts
+            on :attr:`keeps`, every label with source ``built``; ``None`` if the change
+            doesn't apply to this turn. Its id names the base run, so it stays unique across
+            experiments.
         """
         if not self.applies_to(base.turn):
             return None
-        kept = {metric: base.labels[metric] for metric in self.keeps if metric in base.labels}
+        kept = {
+            metric: Label(base.labels[metric].value, "built")
+            for metric in self.keeps
+            if metric in base.labels
+        }
         return LabelledTurn(
-            item_id=f"{base.case_id}+{self.name}",
+            item_id=f"{base.item_id}+{self.name}",
             case_id=base.case_id,
-            source="built",
+            run_id=base.run_id,
             turn=self.apply(base.turn),
-            labels={**kept, self.breaks: False},
+            labels={**kept, self.breaks: Label(False, "built")},
         )
 
 

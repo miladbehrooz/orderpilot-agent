@@ -12,6 +12,7 @@ from pytest_mock import MockerFixture, MockType
 
 from evals import run as run_module
 from evals.errors import EvalSetupError
+from evals.evaluators.judges.contract import contract_fingerprint
 from evals.run import RunArgs, experiment_metadata, git_revision, metrics_for, parse_args
 from evals.settings import eval_settings
 from orderpilot.settings import settings
@@ -171,6 +172,7 @@ def test_experiment_metadata_contains_versions_and_git_sha(
     assert metadata["judge_model"] == "gpt-judge"
     assert metadata["judge_prompts"] == {"answer_correctness": "v2"}
     assert metadata["git_sha"] == "abc1234"
+    assert metadata["agent_contract_sha"] == contract_fingerprint(stub_repo)
     assert metadata["split"] == "full"
 
 

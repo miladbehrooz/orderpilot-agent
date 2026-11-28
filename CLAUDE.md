@@ -77,6 +77,8 @@ uv run langgraph dev                      # local agent server + Studio (see REA
 uv run python -m orderpilot               # terminal chat with the agent
 uv run python -m evals.sync --dataset m1  # eval cases (evals/datasets/m1) -> LangSmith dataset
 uv run python -m evals.run --split smoke  # run an eval experiment (EVAL_REPEATS=k runs per case)
+uv run python -m evals.calibrate --experiment <name> --out cal.json  # judge agreement with labels
+uv run python -m evals.annotate --report cal.json [--dry-run]       # runs to label -> annotation queues
 ```
 
 ## Coding style

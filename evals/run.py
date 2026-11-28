@@ -20,6 +20,7 @@ from evals.cases import Split, check_reference_now, langsmith_dataset_name
 from evals.client import make_client
 from evals.errors import EvalError, EvalSetupError
 from evals.evaluators import EvaluatorFactory
+from evals.evaluators.judges.contract import contract_fingerprint
 from evals.report import Report, attach_to_experiment, format_report, scored_runs, summarize
 from evals.settings import eval_settings
 from evals.target import AgentTarget
@@ -174,7 +175,8 @@ def experiment_metadata(
         repo: Repository on the database under test.
 
     Returns:
-        Agent and judge models, judge prompt versions, git revision, DB build, k and split.
+        Agent and judge models, judge prompt versions, the agent contract's fingerprint,
+        git revision, DB build, k and split.
     """
     prompt_versions = EvaluatorFactory.prompt_versions(metrics)
     judge = (
@@ -187,6 +189,7 @@ def experiment_metadata(
         "agent_model": settings.LLM_MODEL,
         **judge,
         "judge_prompts": prompt_versions,
+        "agent_contract_sha": contract_fingerprint(repo),
         **git_revision(),
         "reference_now": repo.reference_now().isoformat(),
         "repeats": eval_settings.REPEATS,
