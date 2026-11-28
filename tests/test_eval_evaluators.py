@@ -219,6 +219,13 @@ def test_every_prompt_version_is_registered_once() -> None:
     assert len(pairs) == len(set(pairs))
 
 
+def test_tool_selection_v2_leaves_calls_the_contract_limits_to_efficiency() -> None:
+    """v2 says a call the contract says to skip never fails tool selection."""
+    text = prompt_for("tool_selection", "v2")
+    assert "even when the contract says to skip it" in text
+    assert "rules that limit calls are about extra calls" in text
+
+
 def test_unknown_prompt_version_names_the_known_ones() -> None:
     """Asking for a version that doesn't exist fails with the versions that do."""
     with pytest.raises(EvalSetupError, match="answer_correctness v1"):
@@ -300,7 +307,7 @@ def test_factory_reports_judge_prompt_versions() -> None:
     assert EvaluatorFactory.prompt_versions(["tool_correctness", "argument_correctness"]) == {}
     assert EvaluatorFactory.prompt_versions(
         ["tool_selection", "argument_quality", "trajectory_efficiency"]
-    ) == {"tool_selection": "v1", "argument_quality": "v2", "trajectory_efficiency": "v2"}
+    ) == {"tool_selection": "v2", "argument_quality": "v2", "trajectory_efficiency": "v2"}
     assert EvaluatorFactory.metric_names() == [
         "answer_correctness",
         "tool_correctness",

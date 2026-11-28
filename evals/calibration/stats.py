@@ -45,18 +45,19 @@ def cohen_kappa(pairs: Sequence[Pair]) -> float | None:
         pairs: ``(label, verdict)`` pairs.
 
     Returns:
-        Kappa in [-1, 1], or ``None`` when it is undefined: no pairs, or chance agreement of
-        1 (labels and verdicts all the same single value).
+        Kappa in [-1, 1], or ``None`` when it is undefined or says nothing: no pairs, or
+        every label the same value. With one label value kappa is 0 whatever the judge did
+        (or undefined if the verdicts are all that value too), so TPR or TNR alone
+        describes the judge then. A judge whose verdicts are all one value against varied
+        labels does get 0: no better than chance.
     """
-    if not pairs:
+    if not pairs or len({label for label, _ in pairs}) == 1:
         return None
     n = len(pairs)
     observed = sum(label == verdict for label, verdict in pairs) / n
     labels_pass = sum(label for label, _ in pairs) / n
     verdicts_pass = sum(verdict for _, verdict in pairs) / n
     chance = labels_pass * verdicts_pass + (1 - labels_pass) * (1 - verdicts_pass)
-    if chance == 1:
-        return None
     return (observed - chance) / (1 - chance)
 
 
