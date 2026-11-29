@@ -78,7 +78,8 @@ uv run python -m orderpilot               # terminal chat with the agent
 uv run python -m evals.sync --dataset m1  # eval cases (evals/datasets/m1) -> LangSmith dataset
 uv run python -m evals.run --split smoke  # run an eval experiment (EVAL_REPEATS=k runs per case)
 uv run python -m evals.annotate queue --experiment <name> [--dry-run]  # runs to label -> annotation queues
-uv run python -m evals.calibrate --experiment <name> --out cal.json     # judge agreement with human labels
+uv run python -m evals.annotate pull --experiment <name>               # human labels -> evals/datasets/m1-judges/runs.yaml
+uv run python -m evals.calibrate [--dry-run] [--out cal.json]           # judges vs m1-judges: rates, kappa, readiness
 ```
 
 ## Coding style
