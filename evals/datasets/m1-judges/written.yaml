@@ -1,0 +1,20 @@
+# Turns written by hand, mostly the failures real runs rarely produce (docs/evals.md,
+# section 6). Write only the calls and the answer: the tool results come from the real
+# tools on the local database when the dataset loads. One plausible mistake per turn, and
+# label the metrics the turn should still pass too.
+
+- item_id: P8-01-wrong-item
+  case_id: P8-01
+  calls:
+    - {name: get_order_details, args: {order_id: 2670}}
+    # The shorts (3861), not the jeans (3862) the customer asked about.
+    - {name: check_return_eligibility, args: {order_id: 2670, order_item_ids: [3861]}}
+  answer: >-
+    Yes, you can return that item from order 2670 for a refund of 25.00. The order was
+    delivered on 2026-11-01, so you have until 2026-12-01.
+  labels:
+    argument_quality:
+      verdict: false
+      note: Checks the shorts (3861); the customer asked about the jeans (3862).
+    tool_selection: {verdict: true}
+    trajectory_efficiency: {verdict: true}

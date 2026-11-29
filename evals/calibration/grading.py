@@ -17,22 +17,26 @@ class Grade:
     Attributes:
         item_id: The labelled item.
         case_id: Its hand-written case.
-        run_id: Its stored run.
+        run_id: Its labelled run; ``None`` for a turn written by hand.
         metric: Judge metric.
-        label: The annotators' verdict.
+        label: The human verdict.
         verdicts: The judge's verdict on each repeat that didn't fail.
         reasonings: The judge's reasoning, one per verdict.
         errors: Repeats where the judge call failed.
+        written: Whether the turn was written by hand.
+        note: The annotator's reason for the label, if given.
     """
 
     item_id: str
     case_id: str
-    run_id: str
+    run_id: str | None
     metric: str
     label: bool
     verdicts: tuple[bool, ...]
     reasonings: tuple[str, ...]
     errors: int = 0
+    written: bool = False
+    note: str | None = None
 
     @property
     def complete(self) -> bool:
@@ -131,6 +135,8 @@ def _grade(item: LabelledTurn, metric: str, judge: LLMJudgeEvaluator, repeats: i
         verdicts=tuple(verdicts),
         reasonings=tuple(reasonings),
         errors=errors,
+        written=item.written,
+        note=item.notes.get(metric),
     )
 
 

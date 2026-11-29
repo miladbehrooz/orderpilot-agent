@@ -162,15 +162,20 @@ Each case is one question from an already-verified customer. The report is print
 overall numbers are attached to the experiment in LangSmith. `sync` and `run` refuse to
 start if the database was built with a different `--today` than the dataset expects.
 
-To check how far the LLM judges can be trusted, label runs by hand and grade them again
-against those labels. `annotate` adds an experiment's runs worth labelling (every run a
-judge failed, and one run per case) to a LangSmith annotation queue per judge; `calibrate`
-then grades the labelled runs again (no agent runs, nothing written to LangSmith):
+To check how far the LLM judges can be trusted, they are graded against human labels in
+the judge dataset, [`evals/datasets/m1-judges/`](evals/datasets/m1-judges/): real runs
+labelled by hand, and failing turns written by hand where real failures are rare (their
+tool results come from the real tools). `annotate queue` adds an experiment's runs worth
+labelling (every run a judge failed, and one run per case) to a LangSmith annotation queue
+per judge; `annotate pull` copies the labels and notes into the repo; `calibrate` grades
+every labelled turn (no agent runs, nothing written to LangSmith) and says whether each
+judge is ready to gate:
 ```bash
 uv run python -m evals.annotate queue --experiment <experiment name> --dry-run  # what would be queued
 uv run python -m evals.annotate queue --experiment <experiment name>            # fill the queues
-uv run python -m evals.calibrate --experiment <experiment name> --dry-run       # counts and cost
-uv run python -m evals.calibrate --experiment <experiment name>                 # accuracy, precision, TPR, TNR, κ, flips
+uv run python -m evals.annotate pull --experiment <experiment name>             # labels -> runs.yaml
+uv run python -m evals.calibrate --dry-run                                      # counts and cost
+uv run python -m evals.calibrate                                                # accuracy, precision, TPR, TNR, κ, flips, readiness
 ```
 
 ## Development
@@ -193,7 +198,7 @@ uv run pre-commit install                       # run the checks on every commit
 **Next: evaluation**
 - [x] Reference-free LLM judges of the trajectory: tool selection, argument quality, efficiency
 - [ ] Reference-free LLM judges of the answer: task completion, faithfulness to tool results
-- [x] Calibration tooling: annotation queues for human labels, and each judge's agreement with them (accuracy, precision, TPR, TNR, κ, flip rate)
+- [x] Calibration tooling: annotation queues for human labels, a judge dataset of labelled runs and hand-written failing turns, and each judge's agreement with it (accuracy, precision, TPR, TNR, κ, flip rate, readiness)
 - [ ] Calibrate every judge with human labels and its own dataset, before it gates anything
 - [ ] Safety gates in code: no data leaks, no internal IDs, auth before data, prompt-injection cases
 - [ ] Multi-turn conversations with a simulated customer

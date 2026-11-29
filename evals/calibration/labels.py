@@ -1,12 +1,14 @@
 """Human labels: an annotator's verdict on a stored run, per judge metric.
 
 Annotators label runs in the LangSmith annotation queues (``evals.annotate``) under the
-feedback key ``<metric>_human``; the run's feedback holds their average. Human labels are
-the only labels the judges are calibrated against (``docs/evals.md``, section 6).
+feedback key ``<metric>_human``; the run's feedback holds their average. ``annotate pull``
+copies them into the judge dataset (``dataset.py``), next to the turns written by hand.
+Human labels are the only labels the judges are calibrated against (``docs/evals.md``,
+section 6).
 """
 
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from evals.calibration.stored import StoredTurn
 from evals.evaluators.turn import Turn
@@ -15,23 +17,40 @@ from orderpilot.observability import logger
 
 @dataclass(frozen=True, slots=True)
 class LabelledTurn:
-    """A stored run with the verdict each judge should give on it.
+    """A turn with the verdict each judge should give on it.
 
     Attributes:
-        item_id: Stable id, ``P4-01#<run id tail>``. Run ids are UUIDv7, whose first
-            digits are a timestamp shared by runs made close together, so the id uses the
-            random last 12 digits.
+        item_id: Stable id: ``P4-01#<run id tail>`` for a labelled run, and
+            ``P4-01-<the mistake>`` for a turn written by hand. Run ids are UUIDv7, whose
+            first digits are a timestamp shared by runs made close together, so the id
+            uses the random last 12 digits.
         case_id: Hand-written case id.
-        run_id: The stored run.
         turn: The turn to grade.
-        labels: Judge metric to the annotators' verdict. Only these metrics are graded.
+        labels: Judge metric to the human verdict. Only these metrics are graded.
+        run_id: The labelled run; ``None`` for a turn written by hand.
+        notes: Judge metric to the annotator's reason for its label, where given.
+        experiment: The experiment the run belongs to; ``None`` for a written turn.
+        contract_sha: Fingerprint of the agent contract the run was made under, if
+            recorded; ``None`` for a written turn, which is built from today's tools.
     """
 
     item_id: str
     case_id: str
-    run_id: str
     turn: Turn
     labels: Mapping[str, bool]
+    run_id: str | None = None
+    notes: Mapping[str, str] = field(default_factory=dict)
+    experiment: str | None = None
+    contract_sha: str | None = None
+
+    @property
+    def written(self) -> bool:
+        """Return whether the turn was written by hand.
+
+        Returns:
+            ``True`` for a written turn, ``False`` for a labelled run.
+        """
+        return self.run_id is None
 
 
 def human_key(metric: str) -> str:
@@ -87,6 +106,18 @@ def human_labels(stored: StoredTurn, metrics: Iterable[str]) -> dict[str, bool]:
     return labels
 
 
+def run_item_id(stored: StoredTurn) -> str:
+    """Return the item id of a labelled run.
+
+    Args:
+        stored: The stored run.
+
+    Returns:
+        ``<case_id>#<last 12 hex digits of the run id>``.
+    """
+    return f"{stored.case_id}#{stored.run_id[-12:]}"
+
+
 def run_items(turns: Sequence[StoredTurn], metrics: Iterable[str]) -> list[LabelledTurn]:
     """Return every stored run that has at least one human label.
 
@@ -103,14 +134,14 @@ def run_items(turns: Sequence[StoredTurn], metrics: Iterable[str]) -> list[Label
         if labels := human_labels(stored, metrics):
             items.append(
                 LabelledTurn(
-                    item_id=f"{stored.case_id}#{stored.run_id[-12:]}",
+                    item_id=run_item_id(stored),
                     case_id=stored.case_id,
-                    run_id=stored.run_id,
                     turn=stored.turn,
                     labels=labels,
+                    run_id=stored.run_id,
                 )
             )
     return items
 
 
-__all__ = ["LabelledTurn", "human_key", "human_labels", "note_key", "run_items"]
+__all__ = ["LabelledTurn", "human_key", "human_labels", "note_key", "run_item_id", "run_items"]

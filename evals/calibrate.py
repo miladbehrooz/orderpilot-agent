@@ -1,9 +1,9 @@
-"""Calibrate the LLM judges: ``uv run python -m evals.calibrate --experiment <name>``.
+"""Calibrate the LLM judges: ``uv run python -m evals.calibrate [--dataset m1-judges]``.
 
-Grades a stored experiment's human-labelled turns again, without running the agent, and
-measures how often each judge agrees with the annotators' verdicts from the annotation queues
-(``evals.annotate``). Nothing is written to LangSmith. See ``docs/evals.md`` (Judge
-calibration).
+Grades every turn of the judge dataset (runs labelled in the annotation queues and pulled
+with ``evals.annotate pull``, and turns written by hand) without running the agent, and
+measures how often each judge agrees with the human labels, and whether it is ready to
+gate. Nothing is written to LangSmith. See ``docs/evals.md`` (Judge calibration).
 """
 
 import argparse
@@ -12,12 +12,11 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+from evals.calibration.dataset import load_judge_dataset
 from evals.calibration.grading import grade_items
-from evals.calibration.labels import LabelledTurn, run_items
+from evals.calibration.labels import LabelledTurn
 from evals.calibration.report import CalibrationReport, format_counts, format_report, summarize
-from evals.calibration.stored import StoredExperiment, load_experiment
-from evals.cases import check_reference_now
-from evals.client import make_client
+from evals.cases import dataset_dir
 from evals.errors import EvalError, EvalSetupError
 from evals.evaluators import EvaluatorFactory, LLMJudgeEvaluator
 from evals.evaluators.judges.contract import contract_fingerprint
@@ -33,14 +32,14 @@ class CalibrateArgs:
     """What to calibrate, from the command line.
 
     Attributes:
-        experiment: Name of the stored experiment whose turns are graded.
+        dataset: Name of the judge dataset whose turns are graded.
         metrics: Judge metrics to calibrate; empty means every LLM-judge metric.
         repeats: Verdicts per item and metric; odd, so the majority verdict has no tie.
         dry_run: Only count the items and judge calls; build no judge.
         out: File to write the full report to as JSON, if given.
     """
 
-    experiment: str
+    dataset: str = "m1-judges"
     metrics: tuple[str, ...] = ()
     repeats: int = 3
     dry_run: bool = False
@@ -78,7 +77,9 @@ def parse_args(argv: Sequence[str] | None) -> CalibrateArgs:
         return value
 
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0] if __doc__ else None)
-    parser.add_argument("--experiment", required=True, help="stored experiment to grade again")
+    parser.add_argument(
+        "--dataset", default="m1-judges", help="judge dataset to grade (default: m1-judges)"
+    )
     parser.add_argument(
         "--metrics", default="", help="comma-separated judge metrics (default: every judge)"
     )
@@ -91,7 +92,7 @@ def parse_args(argv: Sequence[str] | None) -> CalibrateArgs:
     parser.add_argument("--out", type=Path, default=None, help="write the full report as JSON")
     args = parser.parse_args(argv)
     return CalibrateArgs(
-        experiment=args.experiment,
+        dataset=args.dataset,
         metrics=tuple(name for name in args.metrics.split(",") if name),
         repeats=args.repeats,
         dry_run=args.dry_run,
@@ -122,55 +123,50 @@ def judge_metrics(requested: Sequence[str]) -> list[str]:
     return list(requested)
 
 
-def warn_on_contract_change(experiment: StoredExperiment, repo: OrderRepository) -> None:
-    """Warn when the experiment ran under another agent contract than the local one.
+def warn_on_contract_change(items: Sequence[LabelledTurn], repo: OrderRepository) -> None:
+    """Warn about labelled runs made under another agent contract than the local one.
 
-    The judges are given today's contract. If the rules or tools changed since the run, a
+    The judges are given today's contract. If the rules or tools changed since a run, a
     judge may grade it against rules the agent never had (as with ``is_stuck`` on P1-01).
+    Written turns are built from today's tools, so they always match.
 
     Args:
-        experiment: The stored experiment.
+        items: The labelled turns.
         repo: Repository on the local database.
     """
     local = contract_fingerprint(repo)
-    if experiment.contract_sha != local:
+    stale = sorted(i.item_id for i in items if not i.written and i.contract_sha != local)
+    if stale:
         logger.warning(
-            "{} ran under agent contract {}, but the judges now see {}: rules or tools may "
-            "have changed since, so a judge may grade runs against rules the agent never had",
-            experiment.name,
-            experiment.contract_sha or "(not recorded)",
+            "{} labelled runs ran under another agent contract than the judges now see ({}), "
+            "or one not recorded, so a judge may grade them against rules the agent never "
+            "had: {}",
+            len(stale),
             local,
+            ", ".join(stale),
         )
 
 
-def labelled_items(
-    experiment: StoredExperiment, repo: OrderRepository, metrics: Sequence[str]
-) -> list[LabelledTurn]:
-    """Return the experiment's human-labelled runs.
+def labelled_for(items: Sequence[LabelledTurn], metrics: Sequence[str]) -> list[LabelledTurn]:
+    """Return the items labelled for at least one of the metrics.
 
     Args:
-        experiment: The stored experiment.
-        repo: Repository on the local database; the judges read its TODAY and tools.
-        metrics: Judge metrics whose labels to read.
+        items: The judge dataset's items.
+        metrics: Judge metrics to calibrate.
 
     Returns:
-        One item per run with at least one human label.
+        Those items, in dataset order.
 
     Raises:
-        EvalSetupError: If the experiment ran on another database build than the local one,
-            or none of its runs has a human label yet.
+        EvalSetupError: If none is labelled for any of the metrics.
     """
-    check_reference_now(
-        experiment.reference_now, repo.reference_now(), source=f"Experiment {experiment.name}"
-    )
-    warn_on_contract_change(experiment, repo)
-    items = run_items(experiment.turns, metrics)
-    if not items:
+    selected = [item for item in items if any(metric in item.labels for metric in metrics)]
+    if not selected:
         raise EvalSetupError(
-            f"Experiment {experiment.name} has no human labels yet: queue runs with "
-            f"`python -m evals.annotate queue --experiment {experiment.name}` and label them"
+            f"No item is labelled for {', '.join(metrics)}: label runs with "
+            "`python -m evals.annotate queue` and `pull`, or write turns by hand"
         )
-    return items
+    return selected
 
 
 def calibrate(
@@ -178,7 +174,7 @@ def calibrate(
     metrics: Sequence[str],
     repeats: int,
     *,
-    experiment: str,
+    dataset: str,
     repo: OrderRepository,
 ) -> CalibrationReport:
     """Grade the labelled items with the judges and summarise the agreement.
@@ -187,8 +183,8 @@ def calibrate(
         items: The labelled items.
         metrics: Judge metrics to calibrate.
         repeats: Verdicts per item and metric.
-        experiment: Name of the stored experiment, for the report.
-        repo: Repository on the database the turns ran on.
+        dataset: Name of the judge dataset, for the report.
+        repo: Repository on the database the turns were made on.
 
     Returns:
         The calibration report.
@@ -209,7 +205,7 @@ def calibrate(
     }
     return summarize(
         grades,
-        experiment=experiment,
+        dataset=dataset,
         judge=judge,
         prompt_versions=EvaluatorFactory.prompt_versions(metrics),
         repeats=repeats,
@@ -229,12 +225,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         metrics = judge_metrics(args.metrics)
         repo = SqliteOrderRepository(settings.DB_PATH)
-        experiment = load_experiment(make_client(), args.experiment)
-        items = labelled_items(experiment, repo, metrics)
+        dataset = load_judge_dataset(dataset_dir(args.dataset), repo)
+        items = labelled_for(dataset.items, metrics)
+        warn_on_contract_change(items, repo)
         if args.dry_run:
             print(format_counts(items, metrics, args.repeats))
             return 0
-        report = calibrate(items, metrics, args.repeats, experiment=experiment.name, repo=repo)
+        report = calibrate(items, metrics, args.repeats, dataset=dataset.name, repo=repo)
         if args.out is not None:
             args.out.write_text(report.to_json(), encoding="utf-8")
     except (EvalError, OrderPilotError, OSError) as err:
@@ -252,7 +249,7 @@ __all__ = [
     "CalibrateArgs",
     "calibrate",
     "judge_metrics",
-    "labelled_items",
+    "labelled_for",
     "main",
     "parse_args",
     "warn_on_contract_change",

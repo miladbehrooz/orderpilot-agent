@@ -22,9 +22,11 @@ from pytest_mock import MockerFixture, MockType
 
 from evals import calibrate as calibrate_module
 from evals.calibration import stored as stored_module
+from evals.calibration.dataset import JudgeDataset
 from evals.calibration.grading import grade_items
 from evals.calibration.labels import LabelledTurn
-from evals.calibration.stored import StoredExperiment, StoredTurn, load_experiment
+from evals.calibration.stored import load_experiment
+from evals.cases import dataset_dir
 from evals.errors import EvalSetupError
 from evals.evaluators import ArgumentQualityEvaluator, JudgeVerdict, Turn
 from evals.evaluators import factory as factory_module
@@ -84,7 +86,7 @@ def _item(labels: dict[str, bool], item_id: str = "P3-01#a1b2c3d4e5f6") -> Label
         The item.
     """
     turn = Turn("Can I return order 7?", "Yes.", ({"role": "user", "content": "q"},))
-    return LabelledTurn(item_id, item_id[:5], "run-1", turn, labels)
+    return LabelledTurn(item_id, item_id[:5], turn, labels, run_id="run-1")
 
 
 def test_grade_items_asks_only_labelled_metrics_with_a_judge(
@@ -261,10 +263,11 @@ def test_examples_with_runs_selects_outputs_errors_and_feedback(
 
 
 def test_parse_args_wants_an_odd_number_of_repeats() -> None:
-    """An even count could tie the majority verdict, so it is refused."""
-    assert calibrate_module.parse_args(["--experiment", "e", "--repeats", "5"]).repeats == 5
+    """An even count could tie the majority verdict, so it is refused; m1-judges by default."""
+    args = calibrate_module.parse_args(["--repeats", "5"])
+    assert (args.dataset, args.repeats) == ("m1-judges", 5)
     with pytest.raises(SystemExit):
-        calibrate_module.parse_args(["--experiment", "e", "--repeats", "2"])
+        calibrate_module.parse_args(["--repeats", "2"])
 
 
 def test_judge_metrics_default_to_every_judge_and_refuse_code_metrics() -> None:
@@ -279,160 +282,129 @@ def test_judge_metrics_default_to_every_judge_and_refuse_code_metrics() -> None:
         calibrate_module.judge_metrics(["tool_correctness"])
 
 
-def _experiment(
-    reference_now: str = "2026-11-12T00:00:00+00:00",
-    contract_sha: str | None = None,
-    human: dict[str, float] | None = None,
-) -> StoredExperiment:
-    """Return a stored experiment with one P3-style run.
+def _dataset(contract_sha: str | None = None) -> JudgeDataset:
+    """Return a judge dataset with one labelled run and one written turn.
 
     Args:
-        reference_now: TODAY of its database.
-        contract_sha: Fingerprint of the contract it ran under.
-        human: The run's human labels by feedback key; by default ``tool_selection`` and
-            ``answer_correctness`` pass and ``argument_quality`` fails.
+        contract_sha: Fingerprint of the contract the run was made under.
 
     Returns:
-        The experiment.
+        The dataset. The run passes ``tool_selection`` and ``answer_correctness`` and fails
+        ``argument_quality``; the written turn fails ``argument_quality``.
     """
-    if human is None:
-        human = {
-            "tool_selection_human": 1.0,
-            "argument_quality_human": 0.0,
-            "answer_correctness_human": 1.0,
-        }
-    messages = (
-        {"role": "user", "content": "Can I return order 7?"},
-        {
-            "role": "assistant",
-            "content": "",
-            "tool_calls": [
-                {
-                    "type": "function",
-                    "id": "call-0",
-                    "function": {
-                        "name": "check_return_eligibility",
-                        "arguments": '{"order_id": 7}',
-                    },
-                }
-            ],
-        },
-        {"role": "tool", "tool_call_id": "call-0", "content": '{"reason_code": "ELIGIBLE"}'},
-        {"role": "assistant", "content": "Yes, until 2026-12-04."},
+    turn = Turn(
+        "Can I return order 7?",
+        "Yes, until 2026-12-04.",
+        ({"role": "user", "content": "Can I return order 7?"},),
+        {"expected_outcome": "Yes."},
     )
-    reference = {
-        "expected_outcome": "Yes.",
-        "expected_tool_calls": [{"name": "check_return_eligibility", "args": {"order_id": 7}}],
-        "expected_reason_code": {"tool": "check_return_eligibility", "code": "ELIGIBLE"},
-    }
-    turn = Turn("Can I return order 7?", "Yes, until 2026-12-04.", messages, reference)
-    feedback = {"tool_correctness": 1.0, "argument_correctness": 1.0, "step_count": 1.0, **human}
-    stored = StoredTurn(
-        case_id="P3-01", run_id="019a1f08-0b2c-7d3e-8f40-a1b2c3d4e5f6", turn=turn, feedback=feedback
+    run = LabelledTurn(
+        "P3-01#a1b2c3d4e5f6",
+        "P3-01",
+        turn,
+        {"tool_selection": True, "argument_quality": False, "answer_correctness": True},
+        run_id="019a1f08-0b2c-7d3e-8f40-a1b2c3d4e5f6",
+        experiment="exp",
+        contract_sha=contract_sha,
     )
-    return StoredExperiment(
-        name="exp", reference_now=reference_now, turns=(stored,), contract_sha=contract_sha
+    written = LabelledTurn(
+        "P3-01-wrong-order", "P3-01", turn, {"argument_quality": False}, notes={"x": "y"}
+    )
+    return JudgeDataset(
+        name="m1-judges",
+        description="judges",
+        reference_now=datetime(2026, 11, 12, tzinfo=UTC),
+        items=(run, written),
     )
 
 
-def test_labelled_items_refuse_another_database_build(stub_repo: StubRepository) -> None:
-    """Turns graded against another TODAY would get the wrong contract and dates.
-
-    Args:
-        stub_repo: Stub repository with TODAY 2026-11-12.
-    """
-    with pytest.raises(EvalSetupError, match="reference_now"):
-        calibrate_module.labelled_items(
-            _experiment("2026-10-01T00:00:00+00:00"), stub_repo, ["tool_selection"]
-        )
-
-
-def test_labelled_items_are_the_human_labelled_runs(stub_repo: StubRepository) -> None:
-    """The stored run is an item with its human labels for the metrics asked for, nothing more.
-
-    Args:
-        stub_repo: Stub repository with TODAY 2026-11-12.
-    """
-    metrics = ["tool_selection", "argument_quality"]
-    (item,) = calibrate_module.labelled_items(_experiment(), stub_repo, metrics)
-    assert item.item_id == "P3-01#a1b2c3d4e5f6"
-    assert dict(item.labels) == {"tool_selection": True, "argument_quality": False}
-
-
-def test_labelled_items_refuse_an_experiment_without_human_labels(
-    stub_repo: StubRepository,
-) -> None:
-    """The code metrics' scores are no labels, so an unlabelled experiment can't be graded.
-
-    Args:
-        stub_repo: Stub repository with TODAY 2026-11-12.
-    """
-    with pytest.raises(EvalSetupError, match=r"no human labels yet.*annotate queue"):
-        calibrate_module.labelled_items(_experiment(human={}), stub_repo, ["tool_selection"])
+def test_labelled_for_keeps_the_items_of_the_metrics() -> None:
+    """Only items labelled for a selected metric are graded; none at all is an error."""
+    items = _dataset().items
+    assert [i.item_id for i in calibrate_module.labelled_for(items, ["tool_selection"])] == [
+        "P3-01#a1b2c3d4e5f6"
+    ]
+    assert len(calibrate_module.labelled_for(items, ["argument_quality"])) == 2
+    with pytest.raises(EvalSetupError, match=r"No item is labelled for trajectory_efficiency"):
+        calibrate_module.labelled_for(items, ["trajectory_efficiency"])
 
 
 @pytest.mark.parametrize("recorded", [None, "000000000000"])
-def test_changed_contract_warns(
+def test_changed_contract_warns_about_the_run_only(
     mocker: MockerFixture, stub_repo: StubRepository, recorded: str | None
 ) -> None:
-    """A run made under another contract, or an unrecorded one, is graded with a warning.
+    """A run made under another contract, or an unrecorded one, is named; a written turn not.
 
     Args:
         mocker: Pytest-mock fixture.
-        stub_repo: Stub repository with TODAY 2026-11-12.
-        recorded: The contract fingerprint the experiment recorded.
+        stub_repo: Stub repository.
+        recorded: The contract fingerprint the run recorded.
     """
     logger = mocker.patch.object(calibrate_module, "logger", autospec=True)
-    calibrate_module.labelled_items(
-        _experiment(contract_sha=recorded), stub_repo, ["tool_selection"]
-    )
+    calibrate_module.warn_on_contract_change(_dataset(recorded).items, stub_repo)
     logger.warning.assert_called_once()
+    assert logger.warning.call_args.args[1:] == (
+        1,
+        contract_fingerprint(stub_repo),
+        "P3-01#a1b2c3d4e5f6",
+    )
 
 
 def test_same_contract_does_not_warn(mocker: MockerFixture, stub_repo: StubRepository) -> None:
-    """A run made under today's contract needs no warning.
+    """A run made under today's contract needs no warning, and written turns never do.
 
     Args:
         mocker: Pytest-mock fixture.
-        stub_repo: Stub repository with TODAY 2026-11-12.
+        stub_repo: Stub repository.
     """
     logger = mocker.patch.object(calibrate_module, "logger", autospec=True)
-    experiment = _experiment(contract_sha=contract_fingerprint(stub_repo))
-    calibrate_module.labelled_items(experiment, stub_repo, ["tool_selection"])
+    dataset = _dataset(contract_fingerprint(stub_repo))
+    calibrate_module.warn_on_contract_change(dataset.items, stub_repo)
     logger.warning.assert_not_called()
 
 
 @pytest.fixture
-def offline_main(mocker: MockerFixture, stub_repo: StubRepository) -> None:
-    """Make ``main`` read the stub experiment and repository instead of LangSmith and SQLite.
+def offline_main(mocker: MockerFixture, stub_repo: StubRepository) -> MockType:
+    """Make ``main`` read the stub dataset and repository instead of the repo files and SQLite.
+
+    The loader is tested on its own (``test_eval_judge_dataset.py``), so it is mocked here.
 
     Args:
         mocker: Pytest-mock fixture.
         stub_repo: Stub repository with TODAY 2026-11-12.
+
+    Returns:
+        The mocked ``load_judge_dataset``.
     """
-    mocker.patch.object(calibrate_module, "make_client", autospec=True)
-    mocker.patch.object(
-        calibrate_module, "load_experiment", autospec=True, return_value=_experiment()
-    )
     mocker.patch.object(
         calibrate_module, "SqliteOrderRepository", autospec=True, return_value=stub_repo
     )
+    load: MockType = mocker.patch.object(
+        calibrate_module,
+        "load_judge_dataset",
+        autospec=True,
+        return_value=_dataset(contract_fingerprint(stub_repo)),
+    )
+    return load
 
 
-@pytest.mark.usefixtures("offline_main")
 def test_dry_run_counts_without_building_a_judge(
-    mocker: MockerFixture, capsys: pytest.CaptureFixture[str]
+    mocker: MockerFixture, offline_main: MockType, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """A dry run prints the items and judge calls and never builds the judge.
 
     Args:
         mocker: Pytest-mock fixture.
+        offline_main: The mocked dataset loader.
         capsys: Pytest output capture.
     """
     build_judge = mocker.patch.object(factory_module, "build_judge", autospec=True)
-    assert calibrate_module.main(["--experiment", "exp", "--dry-run"]) == 0
+    assert calibrate_module.main(["--dry-run"]) == 0
     build_judge.assert_not_called()
-    assert "judge calls (3 per item and metric)" in capsys.readouterr().out
+    assert offline_main.call_args.args[0] == dataset_dir("m1-judges")
+    out = capsys.readouterr().out
+    assert "argument_quality           2     0     2" in out
+    assert "12 judge calls (3 per item and metric)" in out
 
 
 @pytest.mark.usefixtures("offline_main")
@@ -442,7 +414,7 @@ def test_main_grades_reports_and_writes_json(
     tmp_path: Any,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """A full run grades every human label, prints a block per metric and writes every grade.
+    """A full run grades every label of every item, prints a block per metric, writes JSON.
 
     Args:
         mocker: Pytest-mock fixture.
@@ -460,38 +432,30 @@ def test_main_grades_reports_and_writes_json(
     answer_judge.return_value.return_value = JudgeVerdict(reasoning="Contradicts.", verdict=False)
     out = tmp_path / "calibration.json"
 
-    code = calibrate_module.main(["--experiment", "exp", "--repeats", "1", "--out", str(out)])
+    assert calibrate_module.main(["--repeats", "1", "--out", str(out)]) == 0
 
-    assert code == 0
     text = capsys.readouterr().out
-    assert "Calibration of exp, 1 verdicts per item" in text
-    assert "answer_correctness (v2): 1 items (pass 1, fail 0)" in text
-    assert "argument_quality (v2): 1 items (pass 0, fail 1)" in text
+    assert "Calibration on m1-judges, 1 verdicts per item" in text
+    assert "answer_correctness (v2): 1 items (pass 1, fail 0, 0 of them written)" in text
+    assert "argument_quality (v2): 2 items (pass 0, fail 2, 1 of them written)" in text
     grades = json.loads(out.read_text(encoding="utf-8"))["grades"]
-    # 1 run with 3 human labels, 1 verdict each.
-    assert sorted(g["metric"] for g in grades) == [
-        "answer_correctness",
-        "argument_quality",
-        "tool_selection",
+    assert sorted((g["item_id"], g["metric"]) for g in grades) == [
+        ("P3-01#a1b2c3d4e5f6", "answer_correctness"),
+        ("P3-01#a1b2c3d4e5f6", "argument_quality"),
+        ("P3-01#a1b2c3d4e5f6", "tool_selection"),
+        ("P3-01-wrong-order", "argument_quality"),
     ]
 
 
 def test_main_reports_a_setup_error(
-    mocker: MockerFixture, capsys: pytest.CaptureFixture[str]
+    offline_main: MockType, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """A missing experiment exits with 2 and says why.
+    """A dataset that doesn't load exits with 2 and says why.
 
     Args:
-        mocker: Pytest-mock fixture.
+        offline_main: The mocked dataset loader.
         capsys: Pytest output capture.
     """
-    mocker.patch.object(calibrate_module, "make_client", autospec=True)
-    mocker.patch.object(calibrate_module, "SqliteOrderRepository", autospec=True)
-    mocker.patch.object(
-        calibrate_module,
-        "load_experiment",
-        autospec=True,
-        side_effect=EvalSetupError("No experiment named 'nope' in LangSmith"),
-    )
-    assert calibrate_module.main(["--experiment", "nope"]) == 2
-    assert "No experiment named 'nope'" in capsys.readouterr().err
+    offline_main.side_effect = EvalSetupError("Duplicate item_id P3-01#a1b2c3d4e5f6")
+    assert calibrate_module.main([]) == 2
+    assert "Duplicate item_id" in capsys.readouterr().err
