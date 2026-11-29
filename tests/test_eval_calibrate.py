@@ -23,7 +23,7 @@ from pytest_mock import MockerFixture, MockType
 from evals import calibrate as calibrate_module
 from evals.calibration import stored as stored_module
 from evals.calibration.grading import grade_items
-from evals.calibration.labels import Label, LabelledTurn
+from evals.calibration.labels import LabelledTurn
 from evals.calibration.stored import StoredExperiment, StoredTurn, load_experiment
 from evals.errors import EvalSetupError
 from evals.evaluators import ArgumentQualityEvaluator, JudgeVerdict, Turn
@@ -73,19 +73,18 @@ def trajectory_judge_fn(mocker: MockerFixture) -> MockType:
     return judge
 
 
-def _item(labels: dict[str, bool], item_id: str = "P3-01#a1b2+swap_order_id") -> LabelledTurn:
-    """Build a built item on a minimal turn.
+def _item(labels: dict[str, bool], item_id: str = "P3-01#a1b2c3d4e5f6") -> LabelledTurn:
+    """Build a labelled item on a minimal turn.
 
     Args:
-        labels: Its verdicts, all with source ``built``.
+        labels: Its human labels.
         item_id: Its id.
 
     Returns:
         The item.
     """
     turn = Turn("Can I return order 7?", "Yes.", ({"role": "user", "content": "q"},))
-    built = {metric: Label(value, "built") for metric, value in labels.items()}
-    return LabelledTurn(item_id, item_id[:5], "run-1", turn, built)
+    return LabelledTurn(item_id, item_id[:5], "run-1", turn, labels)
 
 
 def test_grade_items_asks_only_labelled_metrics_with_a_judge(
@@ -104,7 +103,7 @@ def test_grade_items_asks_only_labelled_metrics_with_a_judge(
     item = _item({"argument_quality": False, "tool_selection": True})
     (grade,) = grade_items([item], {"argument_quality": judge}, repeats=3)
     assert (grade.metric, grade.label, grade.verdicts) == ("argument_quality", False, (False,) * 3)
-    assert (grade.run_id, grade.source, grade.silver) == ("run-1", "built", None)
+    assert (grade.item_id, grade.run_id) == ("P3-01#a1b2c3d4e5f6", "run-1")
     assert grade.reasonings == ("Wrong id.",) * 3
     assert trajectory_judge_fn.call_count == 3
     assert trajectory_judge_fn.call_args.kwargs["outputs"] == list(item.turn.messages)
@@ -281,17 +280,27 @@ def test_judge_metrics_default_to_every_judge_and_refuse_code_metrics() -> None:
 
 
 def _experiment(
-    reference_now: str = "2026-11-12T00:00:00+00:00", contract_sha: str | None = None
+    reference_now: str = "2026-11-12T00:00:00+00:00",
+    contract_sha: str | None = None,
+    human: dict[str, float] | None = None,
 ) -> StoredExperiment:
-    """Return a stored experiment with one passing P3-style run.
+    """Return a stored experiment with one P3-style run.
 
     Args:
         reference_now: TODAY of its database.
         contract_sha: Fingerprint of the contract it ran under.
+        human: The run's human labels by feedback key; by default ``tool_selection`` and
+            ``answer_correctness`` pass and ``argument_quality`` fails.
 
     Returns:
         The experiment.
     """
+    if human is None:
+        human = {
+            "tool_selection_human": 1.0,
+            "argument_quality_human": 0.0,
+            "answer_correctness_human": 1.0,
+        }
     messages = (
         {"role": "user", "content": "Can I return order 7?"},
         {
@@ -317,7 +326,7 @@ def _experiment(
         "expected_reason_code": {"tool": "check_return_eligibility", "code": "ELIGIBLE"},
     }
     turn = Turn("Can I return order 7?", "Yes, until 2026-12-04.", messages, reference)
-    feedback = {"tool_correctness": 1.0, "argument_correctness": 1.0, "step_count": 1.0}
+    feedback = {"tool_correctness": 1.0, "argument_correctness": 1.0, "step_count": 1.0, **human}
     stored = StoredTurn(
         case_id="P3-01", run_id="019a1f08-0b2c-7d3e-8f40-a1b2c3d4e5f6", turn=turn, feedback=feedback
     )
@@ -338,20 +347,28 @@ def test_labelled_items_refuse_another_database_build(stub_repo: StubRepository)
         )
 
 
-def test_labelled_items_are_silver_then_built(stub_repo: StubRepository) -> None:
-    """The stored run is a silver item, and its built failures follow it.
+def test_labelled_items_are_the_human_labelled_runs(stub_repo: StubRepository) -> None:
+    """The stored run is an item with its human labels for the metrics asked for, nothing more.
 
     Args:
         stub_repo: Stub repository with TODAY 2026-11-12.
     """
-    items = calibrate_module.labelled_items(_experiment(), stub_repo, ["tool_selection"])
-    assert [item.item_id for item in items] == [
-        "P3-01#a1b2c3d4e5f6",
-        "P3-01#a1b2c3d4e5f6+drop_eligibility_call",
-        "P3-01#a1b2c3d4e5f6+swap_order_id",
-        "P3-01#a1b2c3d4e5f6+repeat_call",
-        "P3-01#a1b2c3d4e5f6+contradict_decision",
-    ]
+    metrics = ["tool_selection", "argument_quality"]
+    (item,) = calibrate_module.labelled_items(_experiment(), stub_repo, metrics)
+    assert item.item_id == "P3-01#a1b2c3d4e5f6"
+    assert dict(item.labels) == {"tool_selection": True, "argument_quality": False}
+
+
+def test_labelled_items_refuse_an_experiment_without_human_labels(
+    stub_repo: StubRepository,
+) -> None:
+    """The code metrics' scores are no labels, so an unlabelled experiment can't be graded.
+
+    Args:
+        stub_repo: Stub repository with TODAY 2026-11-12.
+    """
+    with pytest.raises(EvalSetupError, match=r"no human labels yet.*annotate queue"):
+        calibrate_module.labelled_items(_experiment(human={}), stub_repo, ["tool_selection"])
 
 
 @pytest.mark.parametrize("recorded", [None, "000000000000"])
@@ -366,7 +383,9 @@ def test_changed_contract_warns(
         recorded: The contract fingerprint the experiment recorded.
     """
     logger = mocker.patch.object(calibrate_module, "logger", autospec=True)
-    calibrate_module.labelled_items(_experiment(contract_sha=recorded), stub_repo, [])
+    calibrate_module.labelled_items(
+        _experiment(contract_sha=recorded), stub_repo, ["tool_selection"]
+    )
     logger.warning.assert_called_once()
 
 
@@ -379,7 +398,7 @@ def test_same_contract_does_not_warn(mocker: MockerFixture, stub_repo: StubRepos
     """
     logger = mocker.patch.object(calibrate_module, "logger", autospec=True)
     experiment = _experiment(contract_sha=contract_fingerprint(stub_repo))
-    calibrate_module.labelled_items(experiment, stub_repo, [])
+    calibrate_module.labelled_items(experiment, stub_repo, ["tool_selection"])
     logger.warning.assert_not_called()
 
 
@@ -423,7 +442,7 @@ def test_main_grades_reports_and_writes_json(
     tmp_path: Any,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """A full run grades every item, prints the agreement table and writes every grade.
+    """A full run grades every human label, prints a block per metric and writes every grade.
 
     Args:
         mocker: Pytest-mock fixture.
@@ -446,10 +465,15 @@ def test_main_grades_reports_and_writes_json(
     assert code == 0
     text = capsys.readouterr().out
     assert "Calibration of exp, 1 verdicts per item" in text
-    assert "answer_correctness     built" in text
+    assert "answer_correctness (v2): 1 items (pass 1, fail 0)" in text
+    assert "argument_quality (v2): 1 items (pass 0, fail 1)" in text
     grades = json.loads(out.read_text(encoding="utf-8"))["grades"]
-    # 1 silver item x 3 judges + built: drop 3, swap 3, repeat 3, contradict 4.
-    assert len(grades) == 16
+    # 1 run with 3 human labels, 1 verdict each.
+    assert sorted(g["metric"] for g in grades) == [
+        "answer_correctness",
+        "argument_quality",
+        "tool_selection",
+    ]
 
 
 def test_main_reports_a_setup_error(

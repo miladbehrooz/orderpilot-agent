@@ -6,7 +6,6 @@ No LangSmith call is made: the client is mocked (autospec for the sync methods, 
 
 import asyncio
 from datetime import UTC, datetime
-from pathlib import Path
 from uuid import uuid4
 
 import pytest
@@ -14,9 +13,9 @@ from langsmith import Client
 from pytest_mock import MockerFixture, MockType
 
 from evals import annotate as annotate_module
+from evals.annotate import QueueArgs
 from evals.calibrate import judge_metrics
 from evals.calibration import queue as queue_module
-from evals.calibration.grading import Grade
 from evals.calibration.queue import (
     ReviewPick,
     ensure_feedback_configs,
@@ -24,7 +23,6 @@ from evals.calibration.queue import (
     pick_for_review,
     queued_run_ids,
 )
-from evals.calibration.report import summarize
 from evals.calibration.stored import StoredExperiment, StoredTurn
 from evals.evaluators import EvaluatorFactory, Turn
 from tests.stubs import StubRepository
@@ -33,148 +31,92 @@ from tests.stubs import StubRepository
 def _turn(
     run_id: str, case_id: str = "P4-01", feedback: dict[str, float] | None = None
 ) -> StoredTurn:
-    """Build a stored run whose ``tool_selection`` silver label passes.
+    """Build a stored run.
 
     Args:
         run_id: The run.
         case_id: Its case.
-        feedback: Extra feedback, e.g. a human label.
+        feedback: Its feedback, e.g. the judge's verdict or a human label; none by default.
 
     Returns:
-        The stored run; its reference expects no tool calls, so it has no
-        ``trajectory_efficiency`` label.
+        The stored run.
     """
     turn = Turn("Can I return order 7?", "Yes.", ({"role": "user", "content": "q"},))
     return StoredTurn(
         case_id=case_id,
         run_id=run_id,
         turn=turn,
-        feedback={"tool_correctness": 1.0, **(feedback or {})},
+        feedback=feedback or {},
         project_id="project-1",
         start_time=datetime(2026, 11, 20, 9, 30, tzinfo=UTC),
     )
 
 
-def _grade(
-    run_id: str,
-    label: bool,
-    verdict: bool,
-    *,
-    case_id: str = "P4-01",
-    source: str = "silver",
-    silver: bool | None = None,
-    metric: str = "tool_selection",
-) -> Grade:
-    """Build a complete grade with three equal verdicts.
+def test_every_judge_fail_is_picked() -> None:
+    """Every run the judge failed is picked, also several from one case; then one sample.
 
-    Args:
-        run_id: Its run.
-        label: Expected verdict.
-        verdict: The judge's verdict.
-        case_id: Its case.
-        source: Label source.
-        silver: The silver label a human label replaced, if any.
-        metric: Judge metric.
-
-    Returns:
-        The grade.
+    A run graded again holds an average, so one fail among passes (0.67) counts too.
     """
-    return Grade(
-        item_id=f"{case_id}#{run_id}",
-        case_id=case_id,
-        run_id=run_id,
-        source=source,  # type: ignore[arg-type]
-        metric=metric,
-        label=label,
-        verdicts=(verdict,) * 3,
-        reasonings=("why",) * 3,
-        silver=silver,
-    )
-
-
-def test_pick_for_review_takes_every_disagreement() -> None:
-    """Every silver disagreement is picked, also several from one case."""
-    grades = [
-        _grade("r1", True, False),
-        _grade("r2", True, False),
-        _grade("r3", True, False, case_id="P5-01"),
-        _grade("r4", True, True),
+    turns = [
+        _turn("r2", feedback={"tool_selection": 0.0}),
+        _turn("r1", feedback={"tool_selection": 0.67}),
+        _turn("r3", "P5-01", {"tool_selection": 0.0}),
+        _turn("r4", feedback={"tool_selection": 1.0}),
     ]
-    turns = [_turn("r1"), _turn("r2"), _turn("r3", "P5-01"), _turn("r4")]
-    picks = pick_for_review(grades, turns, ["tool_selection"], agreements=0, seed=0)
-    assert picks == [
-        ReviewPick("tool_selection", "r1", "P4-01", "disagreement"),
-        ReviewPick("tool_selection", "r2", "P4-01", "disagreement"),
-        ReviewPick("tool_selection", "r3", "P5-01", "disagreement"),
+    assert pick_for_review(turns, ["tool_selection"], seed=0) == [
+        ReviewPick("tool_selection", "r1", "P4-01", "judge_fail"),
+        ReviewPick("tool_selection", "r2", "P4-01", "judge_fail"),
+        ReviewPick("tool_selection", "r3", "P5-01", "judge_fail"),
+        ReviewPick("tool_selection", "r4", "P4-01", "sample"),
     ]
 
 
-def test_agreement_sample_is_seeded_and_one_per_case() -> None:
-    """Agreements are sampled per silver value, at most one per case, the same per seed."""
+def test_one_sample_per_case_among_the_rest() -> None:
+    """Runs the judge passed are sampled one per case, the same for the same seed."""
     cases = ["P3-01", "P3-01", "P4-01", "P4-01", "P5-01", "P5-01"]
-    grades = [_grade(f"r{i}", True, True, case_id=c) for i, c in enumerate(cases)]
-    grades.append(_grade("f1", False, False, case_id="P6-01"))
-    turns = [_turn(g.run_id, g.case_id) for g in grades]
-
-    picks = pick_for_review(grades, turns, ["tool_selection"], agreements=5, seed=0)
-
-    passes = [p for p in picks if p.run_id != "f1"]
-    assert {p.reason for p in picks} == {"agreement_sample"}
-    assert sorted(p.case_id for p in passes) == ["P3-01", "P4-01", "P5-01"]
-    assert [p.run_id for p in picks if p.case_id == "P6-01"] == ["f1"]
-    assert picks == pick_for_review(grades, turns, ["tool_selection"], agreements=5, seed=0)
-    two = pick_for_review(grades, turns, ["tool_selection"], agreements=2, seed=0)
-    assert len([p for p in two if p.run_id != "f1"]) == 2
+    turns = [_turn(f"r{i}", c, {"tool_selection": 1.0}) for i, c in enumerate(cases)]
+    picks = pick_for_review(turns, ["tool_selection"], seed=0)
+    assert {p.reason for p in picks} == {"sample"}
+    assert sorted(p.case_id for p in picks) == ["P3-01", "P4-01", "P5-01"]
+    assert picks == pick_for_review(turns, ["tool_selection"], seed=0)
 
 
-def test_unlabelled_metric_samples_one_run_per_case() -> None:
-    """A metric with no silver label gets one run per case, without needing a grade."""
+def test_other_seed_draws_another_sample() -> None:
+    """A different seed can pick other runs of the same cases."""
+    turns = [_turn(f"r{c}{i}", f"P{c}-01") for c in (3, 4) for i in range(5)]
+    samples = {tuple(pick_for_review(turns, ["tool_selection"], seed=s)) for s in range(10)}
+    assert len(samples) > 1
+
+
+def test_metric_without_judge_feedback_samples_one_run_per_case() -> None:
+    """A metric the experiment never judged gets one run per case, all samples."""
     turns = [_turn("a1"), _turn("a2"), _turn("b1", "P5-01")]
-    picks = pick_for_review([], turns, ["answer_correctness"], agreements=5, seed=0)
+    picks = pick_for_review(turns, ["answer_correctness"], seed=0)
     assert sorted(p.case_id for p in picks) == ["P4-01", "P5-01"]
-    assert {p.reason for p in picks} == {"unlabelled_sample"}
-    assert pick_for_review([], turns, ["tool_selection"], agreements=5, seed=0) == []
+    assert {p.reason for p in picks} == {"sample"}
 
 
 def test_already_labelled_runs_are_not_picked() -> None:
     """A run with a human label for the metric is skipped; its other metrics are not."""
-    grades = [_grade("r1", True, False)]
-    turns = [_turn("r1", feedback={"tool_selection_human": 1.0})]
-    metrics = ["tool_selection", "answer_correctness"]
-    picks = pick_for_review(grades, turns, metrics, agreements=5, seed=0)
-    assert picks == [ReviewPick("answer_correctness", "r1", "P4-01", "unlabelled_sample")]
+    turns = [_turn("r1", feedback={"tool_selection": 0.0, "tool_selection_human": 1.0})]
+    picks = pick_for_review(turns, ["tool_selection", "answer_correctness"], seed=0)
+    assert picks == [ReviewPick("answer_correctness", "r1", "P4-01", "sample")]
 
 
 def test_rerun_with_same_seed_picks_the_same_runs() -> None:
-    """After a sampled run is labelled, a rerun picks the same runs minus that one.
+    """After a picked run is labelled, a rerun picks the same runs minus that one.
 
-    The calibration run after labelling grades that run against its human label, which
-    kept the silver value, so the pools don't change.
+    Labelled runs are dropped after sampling, so a labelled sample is not replaced by
+    another run of its case.
     """
-    cases = [f"P{n}-01" for n in range(3, 9)]
-    grades = [_grade(f"r{i}", True, True, case_id=c) for i, c in enumerate(cases)]
-    turns = [_turn(g.run_id, g.case_id) for g in grades]
-    first = pick_for_review(grades, turns, ["tool_selection"], agreements=3, seed=7)
-
+    turns = [_turn(f"r{n}{i}", f"P{n}-01") for n in range(3, 9) for i in range(3)]
+    first = pick_for_review(turns, ["tool_selection"], seed=7)
     done = first[0].run_id
-    relabelled = [
-        _grade(g.run_id, True, True, case_id=g.case_id, source="human", silver=True)
-        if g.run_id == done
-        else g
-        for g in grades
-    ]
     labelled = [
         _turn(t.run_id, t.case_id, {"tool_selection_human": 1.0}) if t.run_id == done else t
         for t in turns
     ]
-    again = pick_for_review(relabelled, labelled, ["tool_selection"], agreements=3, seed=7)
-    assert again == first[1:]
-
-
-def test_built_grades_are_never_picked() -> None:
-    """A built item is not a real run, so it never goes into a queue."""
-    grades = [_grade("r1", False, True, source="built")]
-    assert pick_for_review(grades, [_turn("r1")], ["tool_selection"], agreements=5, seed=0) == []
+    assert pick_for_review(labelled, ["tool_selection"], seed=7) == first[1:]
 
 
 def test_feedback_configs_created_only_when_missing(mocker: MockerFixture) -> None:
@@ -281,36 +223,23 @@ def test_every_judge_has_a_question() -> None:
     assert all(q.endswith("?") for q in questions.values())
 
 
-def test_parse_args_refuses_negative_agreements() -> None:
-    """Zero agreements is allowed (disagreements only); a negative number is not."""
-    report = ["--report", "cal.json"]
-    assert annotate_module.parse_args([*report, "--agreements", "0"]).agreements == 0
-    with pytest.raises(SystemExit):
-        annotate_module.parse_args([*report, "--agreements", "-1"])
-
-
-@pytest.fixture
-def report_file(tmp_path: Path) -> Path:
-    """Write a calibration report with one disagreement on run ``r1`` and one agreement.
-
-    Args:
-        tmp_path: Temporary directory.
-
-    Returns:
-        The report file.
-    """
-    grades = [_grade("r1", True, False), _grade("r2", True, True, case_id="P5-01")]
-    report = summarize(
-        grades, experiment="exp", judge={}, prompt_versions={"tool_selection": "v1"}, repeats=3
+def test_parse_args_needs_the_queue_command() -> None:
+    """``queue`` and ``--experiment`` are required; metrics are split on commas."""
+    for argv in ([], ["queue"]):
+        with pytest.raises(SystemExit):
+            annotate_module.parse_args(argv)
+    args = annotate_module.parse_args(
+        ["queue", "--experiment", "exp", "--metrics", "tool_selection,argument_quality"]
     )
-    path = tmp_path / "calibration.json"
-    path.write_text(report.to_json(), encoding="utf-8")
-    return path
+    assert args == QueueArgs("exp", ("tool_selection", "argument_quality"))
 
 
 @pytest.fixture
 def offline_annotate(mocker: MockerFixture, stub_repo: StubRepository) -> dict[str, MockType]:
     """Make ``main`` read a stub experiment and repository, and mock every queue write.
+
+    The experiment's judge failed ``r1`` (P4-01) and passed ``r2`` (P5-01), which is
+    already queued.
 
     Args:
         mocker: Pytest-mock fixture.
@@ -322,7 +251,10 @@ def offline_annotate(mocker: MockerFixture, stub_repo: StubRepository) -> dict[s
     experiment = StoredExperiment(
         name="exp",
         reference_now="2026-11-12T00:00:00+00:00",
-        turns=(_turn("r1"), _turn("r2", "P5-01")),
+        turns=(
+            _turn("r1", feedback={"tool_selection": 0.0}),
+            _turn("r2", "P5-01", {"tool_selection": 1.0}),
+        ),
     )
     mocker.patch.object(annotate_module, "make_client", autospec=True)
     mocker.patch.object(annotate_module, "load_experiment", autospec=True, return_value=experiment)
@@ -338,53 +270,51 @@ def offline_annotate(mocker: MockerFixture, stub_repo: StubRepository) -> dict[s
 
 
 def test_annotate_dry_run_adds_nothing(
-    report_file: Path,
-    offline_annotate: dict[str, MockType],
-    capsys: pytest.CaptureFixture[str],
+    offline_annotate: dict[str, MockType], capsys: pytest.CaptureFixture[str]
 ) -> None:
     """A dry run prints the picks and creates no config, queue or item.
 
     Args:
-        report_file: The calibration report.
         offline_annotate: The mocked queue functions.
         capsys: Pytest output capture.
     """
-    assert annotate_module.main(["--report", str(report_file), "--dry-run"]) == 0
+    argv = ["queue", "--experiment", "exp", "--metrics", "tool_selection", "--dry-run"]
+    assert annotate_module.main(argv) == 0
     for mock in offline_annotate.values():
         mock.assert_not_called()
     out = capsys.readouterr().out
     assert "Runs to label from exp (seed 0):" in out
     (row,) = [line for line in out.splitlines() if line.startswith("tool_selection")]
-    assert row.split() == ["tool_selection", "1", "1", "0"]
+    assert row.split() == ["tool_selection", "1", "1"]
 
 
 def test_annotate_adds_only_runs_not_yet_queued(
-    report_file: Path,
-    offline_annotate: dict[str, MockType],
-    capsys: pytest.CaptureFixture[str],
+    offline_annotate: dict[str, MockType], capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """The disagreement is added; the sampled agreement already in the queue is not.
+    """The judge's fail is added; the sampled pass already in the queue is not.
 
     Args:
-        report_file: The calibration report.
         offline_annotate: The mocked queue functions.
         capsys: Pytest output capture.
     """
-    assert annotate_module.main(["--report", str(report_file)]) == 0
+    argv = ["queue", "--experiment", "exp", "--metrics", "tool_selection"]
+    assert annotate_module.main(argv) == 0
     offline_annotate["ensure_feedback_configs"].assert_called_once()
     (_, _, runs) = offline_annotate["add_runs"].call_args.args
     assert [run.run_id for run in runs] == ["r1"]
     assert "orderpilot-label-tool_selection: 1 runs added" in capsys.readouterr().out
 
 
-def test_annotate_reports_an_old_report(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    """A file that isn't a report of this version exits with 2 and says why.
+def test_annotate_refuses_a_code_metric(
+    offline_annotate: dict[str, MockType], capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A metric that isn't an LLM judge exits with 2 and says why.
 
     Args:
-        tmp_path: Temporary directory.
+        offline_annotate: The mocked queue functions.
         capsys: Pytest output capture.
     """
-    path = tmp_path / "old.json"
-    path.write_text('{"experiment": "exp"}', encoding="utf-8")
-    assert annotate_module.main(["--report", str(path)]) == 2
-    assert "run calibrate --out again" in capsys.readouterr().err
+    argv = ["queue", "--experiment", "exp", "--metrics", "tool_correctness"]
+    assert annotate_module.main(argv) == 2
+    assert "Not LLM-judge metrics: tool_correctness" in capsys.readouterr().err
+    offline_annotate["add_runs"].assert_not_called()

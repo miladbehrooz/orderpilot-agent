@@ -1,18 +1,13 @@
-"""Calibration report: agreement of each judge with its labels, and every disagreement."""
+"""Calibration report: agreement of each judge with the human labels, and every disagreement."""
 
 import json
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field
-from pathlib import Path
-from typing import Any, Literal, get_args
+from typing import Any
 
 from evals.calibration.grading import Grade
-from evals.calibration.labels import LabelledTurn, LabelSource
+from evals.calibration.labels import LabelledTurn
 from evals.calibration.stats import cohen_kappa, kappa_interval, wilson
-from evals.errors import EvalSetupError
-
-ReportSource = Literal["silver", "built", "human", "all"]
-"""Which grades a row covers: one label source, or all of them."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -50,20 +45,24 @@ class Rate:
 
 @dataclass(frozen=True, slots=True)
 class Agreement:
-    """How one judge metric agrees with its labels on one label source.
+    """How one judge metric agrees with the human labels.
 
-    "Pass" is the positive class: TPR is how often the judge passes a turn labelled pass,
-    TNR how often it fails a turn labelled fail.
+    "Pass" is the positive class: TPR (recall) is how often the judge passes a turn
+    labelled pass, TNR how often it fails a turn labelled fail.
 
     Attributes:
         metric: Judge metric.
-        source: Label source of the grades, or ``all``.
         items: Complete grades (every repeat gave a verdict).
         tp: Labelled pass, judged pass.
         fn: Labelled pass, judged fail.
         tn: Labelled fail, judged fail.
         fp: Labelled fail, judged pass.
-        tpr: True-positive rate, or ``None`` without pass labels.
+        accuracy: Share of items where the judge agrees with the label, or ``None``
+            without items.
+        precision: Share of the judge's passes labelled pass, or ``None`` without passes.
+        fail_precision: Share of the judge's fails labelled fail, or ``None`` without
+            fails: how often a gate on this judge would be right to fail a run.
+        tpr: True-positive rate (recall), or ``None`` without pass labels.
         tnr: True-negative rate, or ``None`` without fail labels.
         kappa: Cohen's kappa, or ``None`` if undefined.
         kappa_ci: Bootstrap 95% interval of kappa, or ``None``.
@@ -73,34 +72,20 @@ class Agreement:
     """
 
     metric: str
-    source: ReportSource
     items: int
     tp: int
     fn: int
     tn: int
     fp: int
+    accuracy: Rate | None
+    precision: Rate | None
+    fail_precision: Rate | None
     tpr: Rate | None
     tnr: Rate | None
     kappa: float | None
     kappa_ci: tuple[float, float] | None
     flip_rate: float | None
     errors: int
-
-
-@dataclass(frozen=True, slots=True)
-class SilverReview:
-    """How the silver labels of one metric held up under human review.
-
-    Attributes:
-        metric: Judge metric.
-        reviewed: Items with both a silver and a human label.
-        overturned: Items whose human label differs from their silver label, i.e. where
-            the reference was wrong.
-    """
-
-    metric: str
-    reviewed: int
-    overturned: tuple[str, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -112,8 +97,7 @@ class CalibrationReport:
         judge: Judge provider, model and temperature.
         prompt_versions: Prompt version of each graded judge metric.
         repeats: Verdicts per item and metric.
-        agreements: One row per metric and label source with grades.
-        silver_reviews: One per metric with human-reviewed silver labels.
+        agreements: One per graded metric.
         grades: Every grade, for ``--out`` and for review.
     """
 
@@ -122,7 +106,6 @@ class CalibrationReport:
     prompt_versions: Mapping[str, str]
     repeats: int
     agreements: tuple[Agreement, ...]
-    silver_reviews: tuple[SilverReview, ...]
     grades: tuple[Grade, ...] = field(repr=False)
 
     @property
@@ -130,12 +113,10 @@ class CalibrationReport:
         """Return the complete grades whose majority verdict differs from the label.
 
         Returns:
-            Those grades: built failures first (a miss is a rubric gap), then human labels
-            (a judge error), then silver labels (which may be the label's fault).
+            Those grades, by metric and then item.
         """
-        order: dict[LabelSource, int] = {"built": 0, "human": 1, "silver": 2}
         missed = [g for g in self.grades if g.complete and not g.agrees]
-        return sorted(missed, key=lambda g: (order[g.source], g.metric, g.item_id))
+        return sorted(missed, key=lambda g: (g.metric, g.item_id))
 
     def to_json(self) -> str:
         """Serialise the whole report, every grade included.
@@ -146,18 +127,17 @@ class CalibrationReport:
         return json.dumps(asdict(self), ensure_ascii=False, indent=2)
 
 
-def agreement(grades: Sequence[Grade], metric: str, source: ReportSource) -> Agreement:
-    """Compute one metric's agreement with its labels.
+def agreement(grades: Sequence[Grade], metric: str) -> Agreement:
+    """Compute one metric's agreement with its human labels.
 
     Args:
-        grades: Grades of any metrics and sources.
+        grades: Grades of any metrics.
         metric: The judge metric.
-        source: The label source to keep, or ``all``.
 
     Returns:
         The agreement, from the majority verdict of each complete grade.
     """
-    selected = [g for g in grades if g.metric == metric and source in ("all", g.source)]
+    selected = [g for g in grades if g.metric == metric]
     complete = [g for g in selected if g.complete]
     pairs = [(g.label, g.verdict) for g in complete]
     tp = sum(label and verdict for label, verdict in pairs)
@@ -167,12 +147,14 @@ def agreement(grades: Sequence[Grade], metric: str, source: ReportSource) -> Agr
     repeated = [g for g in complete if len(g.verdicts) > 1]
     return Agreement(
         metric=metric,
-        source=source,
         items=len(complete),
         tp=tp,
         fn=fn,
         tn=tn,
         fp=fp,
+        accuracy=Rate.of(tp + tn, len(complete)),
+        precision=Rate.of(tp, tp + fp),
+        fail_precision=Rate.of(tn, tn + fn),
         tpr=Rate.of(tp, tp + fn),
         tnr=Rate.of(tn, tn + fp),
         kappa=cohen_kappa(pairs),
@@ -180,21 +162,6 @@ def agreement(grades: Sequence[Grade], metric: str, source: ReportSource) -> Agr
         flip_rate=sum(g.flipped for g in repeated) / len(repeated) if repeated else None,
         errors=len(selected) - len(complete),
     )
-
-
-def silver_review(grades: Sequence[Grade], metric: str) -> SilverReview:
-    """Count the silver labels of one metric that a human checked, and those overturned.
-
-    Args:
-        grades: Grades of any metrics and sources.
-        metric: The judge metric.
-
-    Returns:
-        The review, from the human grades that kept the silver label they replaced.
-    """
-    reviewed = [g for g in grades if g.metric == metric and g.silver is not None]
-    overturned = tuple(g.item_id for g in reviewed if g.silver != g.label)
-    return SilverReview(metric=metric, reviewed=len(reviewed), overturned=overturned)
 
 
 def summarize(
@@ -205,7 +172,7 @@ def summarize(
     prompt_versions: Mapping[str, str],
     repeats: int,
 ) -> CalibrationReport:
-    """Build the report: per metric, one row per label source and one over all of them.
+    """Build the report: one agreement per graded metric.
 
     Args:
         grades: Every grade.
@@ -215,68 +182,21 @@ def summarize(
         repeats: Verdicts per item and metric.
 
     Returns:
-        The report. A source without grades for a metric gets no row, and a metric without
-        reviewed silver labels gets no silver review.
+        The report. A metric without grades gets no agreement.
     """
     rows = [
-        agreement(grades, metric, source)
+        agreement(grades, metric)
         for metric in prompt_versions
-        for source in get_args(ReportSource)
-        if any(g.metric == metric and source in ("all", g.source) for g in grades)
+        if any(g.metric == metric for g in grades)
     ]
-    reviews = [silver_review(grades, metric) for metric in prompt_versions]
     return CalibrationReport(
         experiment=experiment,
         judge=judge,
         prompt_versions=prompt_versions,
         repeats=repeats,
         agreements=tuple(rows),
-        silver_reviews=tuple(r for r in reviews if r.reviewed),
         grades=tuple(grades),
     )
-
-
-@dataclass(frozen=True, slots=True)
-class SavedReport:
-    """The parts of a report written with ``--out`` that labelling needs.
-
-    Attributes:
-        experiment: The stored experiment that was graded.
-        metrics: The graded judge metrics, in report order.
-        grades: Every grade.
-    """
-
-    experiment: str
-    metrics: tuple[str, ...]
-    grades: tuple[Grade, ...]
-
-
-def load_report(path: Path) -> SavedReport:
-    """Read a report that ``calibrate --out`` wrote.
-
-    Args:
-        path: The JSON file.
-
-    Returns:
-        Its experiment, metrics and grades.
-
-    Raises:
-        EvalSetupError: If the file is not a calibration report, or was written by an
-            older version that didn't record each grade's run.
-    """
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        grades = tuple(
-            Grade(**{**g, "verdicts": tuple(g["verdicts"]), "reasonings": tuple(g["reasonings"])})
-            for g in data["grades"]
-        )
-        return SavedReport(
-            experiment=data["experiment"], metrics=tuple(data["prompt_versions"]), grades=grades
-        )
-    except (ValueError, KeyError, TypeError) as err:
-        raise EvalSetupError(
-            f"{path} is not a calibration report of this version; run calibrate --out again"
-        ) from err
 
 
 def format_report(report: CalibrationReport, reasoning_chars: int = 400) -> str:
@@ -287,38 +207,29 @@ def format_report(report: CalibrationReport, reasoning_chars: int = 400) -> str:
         reasoning_chars: How much of the judge's reasoning to show per disagreement.
 
     Returns:
-        A header with the judge and prompts, the agreement table, then each disagreement
-        with the judge's first reasoning.
+        A header with the judge, one block per metric with its counts and rates, then each
+        disagreement with the judge's first reasoning.
     """
     judge = ", ".join(f"{k}={v}" for k, v in report.judge.items())
-    prompts = ", ".join(f"{metric} {version}" for metric, version in report.prompt_versions.items())
-    header = f"{'metric':<22} {'source':<6} {'items':>5} {'TP':>4} {'FN':>4} {'TN':>4} {'FP':>4} "
-    header += f"{'TPR [95% CI]':>18} {'TNR [95% CI]':>18} {'kappa [95% CI]':>21} "
-    header += f"{'flips':>6} {'errors':>6}"
     lines = [
         f"Calibration of {report.experiment}, {report.repeats} verdicts per item",
         f"judge: {judge}",
-        f"prompts: {prompts}",
-        "",
-        header,
-        "-" * len(header),
     ]
     for a in report.agreements:
         flips = "n/a" if a.flip_rate is None else f"{a.flip_rate:.0%}"
-        lines.append(
-            f"{a.metric:<22} {a.source:<6} {a.items:>5} {a.tp:>4} {a.fn:>4} {a.tn:>4} {a.fp:>4} "
-            f"{_rate(a.tpr):>18} {_rate(a.tnr):>18} {_kappa(a.kappa, a.kappa_ci):>21} "
-            f"{flips:>6} {a.errors:>6}"
-        )
-
-    if report.silver_reviews:
-        lines += ["", "Silver labels checked by a human:"]
-    for review in report.silver_reviews:
-        overturned = f": {', '.join(review.overturned)}" if review.overturned else ""
-        lines.append(
-            f"- {review.metric}: {review.reviewed} reviewed, "
-            f"{len(review.overturned)} overturned{overturned}"
-        )
+        version = report.prompt_versions.get(a.metric, "?")
+        lines += [
+            "",
+            f"{a.metric} ({version}): {a.items} items (pass {a.tp + a.fn}, fail {a.tn + a.fp}), "
+            f"flips {flips}, errors {a.errors}",
+            f"  {'confusion':<16} TP {a.tp}   FN {a.fn}   TN {a.tn}   FP {a.fp}",
+            f"  {'accuracy':<16} {_rate(a.accuracy)}",
+            f"  {'precision':<16} {_rate(a.precision)}",
+            f"  {'fail precision':<16} {_rate(a.fail_precision)}",
+            f"  {'TPR (recall)':<16} {_rate(a.tpr)}",
+            f"  {'TNR':<16} {_rate(a.tnr)}",
+            f"  {'kappa':<16} {_kappa(a.kappa, a.kappa_ci)}",
+        ]
 
     disagreements = report.disagreements
     lines += ["", f"Disagreements ({len(disagreements)}):"]
@@ -326,8 +237,8 @@ def format_report(report: CalibrationReport, reasoning_chars: int = 400) -> str:
         verdicts = " ".join("pass" if v else "fail" for v in g.verdicts)
         reasoning = " ".join(g.reasonings[0].split())[:reasoning_chars]
         lines += [
-            f"- {g.metric} on {g.item_id} ({g.source}): label "
-            f"{'pass' if g.label else 'fail'}, verdicts {verdicts}",
+            f"- {g.metric} on {g.item_id}: label {'pass' if g.label else 'fail'}, "
+            f"verdicts {verdicts}",
             f"  {reasoning}",
         ]
     return "\n".join(lines)
@@ -342,25 +253,19 @@ def format_counts(items: Sequence[LabelledTurn], metrics: Sequence[str], repeats
         repeats: Verdicts per item and metric.
 
     Returns:
-        A table of items per metric and source (pass and fail labels), and the number of
+        A table of labelled items per metric (pass and fail labels), and the number of
         judge calls.
     """
-    header = f"{'metric':<22} {'source':<6} {'items':>5} {'pass':>5} {'fail':>5}"
+    header = f"{'metric':<22} {'items':>5} {'pass':>5} {'fail':>5}"
     lines = [header, "-" * len(header)]
     calls = 0
     for metric in metrics:
-        for source in get_args(LabelSource):
-            labels = [
-                i.labels[metric].value
-                for i in items
-                if metric in i.labels and i.labels[metric].source == source
-            ]
-            if labels:
-                calls += len(labels) * repeats
-                lines.append(
-                    f"{metric:<22} {source:<6} {len(labels):>5} {sum(labels):>5} "
-                    f"{len(labels) - sum(labels):>5}"
-                )
+        labels = [i.labels[metric] for i in items if metric in i.labels]
+        if labels:
+            calls += len(labels) * repeats
+            lines.append(
+                f"{metric:<22} {len(labels):>5} {sum(labels):>5} {len(labels) - sum(labels):>5}"
+            )
     lines += ["", f"{calls} judge calls ({repeats} per item and metric)"]
     return "\n".join(lines)
 
@@ -398,13 +303,8 @@ __all__ = [
     "Agreement",
     "CalibrationReport",
     "Rate",
-    "ReportSource",
-    "SavedReport",
-    "SilverReview",
     "agreement",
     "format_counts",
     "format_report",
-    "load_report",
-    "silver_review",
     "summarize",
 ]

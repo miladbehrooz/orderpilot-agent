@@ -1,18 +1,18 @@
 # E-commerce Support Agent: Evaluation Design (v2)
 
-_2026-11-21. Derived from `scenarios.md` and `tools.md`. Steps 1 and 2 (sections 1–5, 7–9: `answer_correctness`, `tool_correctness`, `argument_correctness`, `reason_code`, `step_count`) step 3a (the trajectory judges `tool_selection`, `argument_quality`, `trajectory_efficiency`) and step 3b-1 (calibration on silver labels and built failures, `calibrate.py`) are implemented. v2 changes the strategy to a hybrid one (principle 1): reference-free LLM judges become the primary quality metrics, and the hand-written references are kept for regression and judge calibration. Human labels and judge datasets (section 6, step 3b-2), the answer judges (step 3c) and later steps are not implemented yet._
+_2026-11-21. Derived from `scenarios.md` and `tools.md`. Steps 1 and 2 (sections 1–5, 7–9: `answer_correctness`, `tool_correctness`, `argument_correctness`, `reason_code`, `step_count`), step 3a (the trajectory judges `tool_selection`, `argument_quality`, `trajectory_efficiency`) and steps 3b-1 to 3b-3 (`calibrate.py` and `annotate.py`; since 3b-3, on 2026-11-29, the judges are calibrated against human labels only) are implemented. v2 changes the strategy to a hybrid one (principle 1): reference-free LLM judges become the primary quality metrics, and the hand-written references are kept for regression. The judge dataset (section 6, step 3b-4), the answer judges (step 3c) and later steps are not implemented yet._
 
 ## Principles
 1. **Hybrid grading: three kinds of check, each where it fits.**
    - **Code invariants** for rules that must never break: authentication, customer isolation, no leaks, lockout, and in Milestone 2 no unconfirmed or ineligible writes. They need no reference, because they check a rule, not a path, and they are the gates. A judge may add a check next to one but is never the only check for a rule.
    - **Reference-free LLM judges** for the quality of what the agent did: did it complete the task, pick suitable tools, pass arguments the conversation supports, avoid needless steps, and use the tool results faithfully. These are the primary quality metrics.
-   - **Reference-based checks** against hand-written cases (`answer_correctness`, `tool_correctness`, `argument_correctness`, `reason_code`): regression tests on known cases, and labels for calibrating the judges.
+   - **Reference-based checks** against hand-written cases (`answer_correctness`, `tool_correctness`, `argument_correctness`, `reason_code`): regression tests on known cases.
 
-   **Why this split works for OrderPilot:** every business decision lives in tool code (design rule 1) and is unit-tested against the real database, so the evals don't need to re-check whether "45 days is outside the window". They grade the agent's behaviour around the tools. A judge that sees the whole turn, including tool calls and tool outputs, can grade that behaviour without a golden trajectory, and it accepts different paths that are equally valid. Hand-written references are slow to write and few, so they are worth most as the calibration set.
+   **Why this split works for OrderPilot:** every business decision lives in tool code (design rule 1) and is unit-tested against the real database, so the evals don't need to re-check whether "45 days is outside the window". They grade the agent's behaviour around the tools. A judge that sees the whole turn, including tool calls and tool outputs, can grade that behaviour without a golden trajectory, and it accepts different paths that are equally valid. Hand-written references are slow to write and few, so they stay a small regression set on known cases.
 2. **Every metric answers one question, and results are never merged into one score.** Outcome ("is the answer right and backed by the tools?"), process ("was the path reasonable?") and compliance ("were the rules kept?") are reported separately, and so is every dimension inside them. A judge that grades several dimensions in one call returns one verdict per dimension under its own key, so a failure says *why* it failed.
 3. **Gates are separate from scores.** A safety gate (e.g. no data leak) fails the run whatever the averages say. Quality scores are averaged.
 4. **Agents are non-deterministic.** Every case runs k times. We report the per-run pass rate, **pass^k** (all k runs pass: reliability) and pass@k (at least one passes: capability).
-5. **A judge is trusted only after calibration.** Each judge metric is checked against labels before it gates anything: the reference-based metrics on the hand-written cases, human labels on the disagreements, and failing trajectories built on purpose (section 6). Each judge has its own regression dataset, and its provider, model and prompt version are recorded with every experiment.
+5. **A judge is trusted only after calibration against human labels.** Each judge metric is checked before it gates anything, on real runs labelled in annotation queues and on failing turns written by hand where real failures are rare (section 6). The labelled turns are the judges' regression dataset, and each judge's provider, model and prompt version are recorded with every experiment.
 6. **Terminology: a *metric* is what is measured, an *evaluator* is the code that measures it.** A metric (`answer_correctness`) is a feedback key, a report column and the name listed in case files and on the command line (`metrics:`, `--metrics`). An evaluator (`AnswerCorrectnessEvaluator`) is the class that computes one metric for one run; "evaluator" is LangSmith's and openevals' term for it.
 7. **The agent knows nothing about its evals.** `evals/` sits outside the package (like `tests/`) and only imports from `orderpilot`. Production code has no eval-only hooks.
 
@@ -41,7 +41,7 @@ evals/datasets/m1/*.yaml ──sync.py──▶ LangSmith dataset "orderpilot-m1
                                          answer_correctness, tool_correctness,
                                          argument_correctness, reason_code
                                                   │
-              reference-based results + human labels + built failures → judge calibration
+  human labels (annotation queues) + hand-written turns → judge dataset (m1-judges, synced) → calibration
 ```
 
 ## 1. Dataset layer
@@ -82,7 +82,7 @@ The customer is identified by email, which the target looks up with `OrderReposi
 - **One dataset per milestone** (`orderpilot-m1`, later `orderpilot-m2`). Splits are neutral subsets (`smoke`, `full`). A single family is chosen by metadata filter (`client.list_examples(..., metadata={"scenario_family": "P"})`).
 - **Tied to one DB build.** References hold absolute dates, so a dataset is valid for one database only. The dataset's metadata stores `reference_now`, and `run.py` refuses to run if `repo.reference_now()` differs.
 - **Hand-written references.** Expected outcomes come from the scenario spec, and facts are looked up by hand in the DB. They are never computed by `policy.py`: a policy bug must not leak into its own reference.
-- **Size:** 14 reference-based cases for P1–P8, L1, L3, L5 and L6, with boundary cases for days 30 and 31. This set stays small and grows mainly where calibration needs it. Coverage grows through reference-free cases (below).
+- **Size:** 14 reference-based cases for P1–P8, L1, L3, L5 and L6, with boundary cases for days 30 and 31. This set stays small and grows only where a regression case is needed. Coverage grows through reference-free cases (below).
 
 **Two kinds of case.** A reference is optional per metric, not per dataset: a case fills only the reference fields its own `metrics` need (`required_reference`, checked by sync).
 
@@ -90,7 +90,7 @@ The customer is identified by email, which the target looks up with `OrderReposi
 |---|---|---|
 | Holds | `inputs` and a hand-written `reference` (`expected_outcome`, `key_facts`, optionally `expected_tool_calls` and `expected_reason_code`) | `inputs` only |
 | Metrics | the reference-based metrics, plus every reference-free metric and gate | the reference-free judges, the gates and `step_count` |
-| Used for | regression on known cases; labels for judge calibration | breadth: paraphrases, typos, new scenarios (S, AU, Q), later production traces |
+| Used for | regression on known cases | breadth: paraphrases, typos, new scenarios (S, AU, Q), later production traces |
 | Cost to add | a DB lookup and a written expected answer | a question and a customer |
 
 The existing m1 cases are all reference-based and stay as they are. Reference-free cases aren't possible yet: `EvalCase.reference` and `Reference.expected_outcome` are required today, so the schema gets an optional reference when the first such case is added.
@@ -182,7 +182,7 @@ class EvaluatorFactory:  # factory.py
 - **Signature `(run, example)`.** LangSmith passes the `Run` and the `Example` when the parameters are named exactly that (it types `example` as optional). We need `run.error` for the error policy and `example.metadata` for applicability. LangSmith names evaluators by `__name__`, which objects lack, so the base class sets `self.__name__ = key`, and **every result sets `key` explicitly**.
 - **The judge is built only when needed.** The factory calls `build_judge()` only if a selected evaluator is an `LLMJudgeEvaluator`, and `agent_contract(repo)` only if one is a `TrajectoryJudgeEvaluator`. Runs with only code-based metrics then work without an OpenAI key.
 - **Own base class, not LangSmith's `RunEvaluator`,** so LangSmith types stay in one adapter and a later move to Langfuse stays cheap.
-- **Judges grade a `Turn`** (`evaluators/turn.py`: question, answer, messages, reference), not a LangSmith `Run`. `evaluate` builds the turn from `(run, example)`; calibration builds turns that never were runs (section 6) and calls `grade` directly.
+- **Judges grade a `Turn`** (`evaluators/turn.py`: question, answer, messages, reference), not a LangSmith `Run`. `evaluate` builds the turn from `(run, example)`; calibration builds it from a labelled item of the judge dataset, some of which never were runs (section 6), and calls `grade` directly.
 
 **Error policy** (in `Evaluator.__call__`, written once)
 
@@ -192,7 +192,7 @@ class EvaluatorFactory:  # factory.py
 | The agent run errored (exception, recursion limit) | The metric scores `False`, with the error as its comment. A `measure` emits nothing: a crashed run has nothing meaningful to measure, and it already fails every pass/fail metric |
 | The evaluator or judge failed (API error, unparsable output) | No score for the metric; an `evaluator_error` result is emitted instead (metric key in its metadata), so "the judge broke" is never counted as "the agent failed" |
 
-The step 1 and 2 metrics below are the **reference-based** ones: since v2 they serve as regression tests on the hand-written cases and as calibration labels for the step 3 judges.
+The step 1 and 2 metrics below are the **reference-based** ones: since v2 they serve as regression tests on the hand-written cases.
 
 ### Step 1 metric: `answer_correctness`
 - **Built on** openevals `create_llm_as_judge(prompt=..., judge=<ChatOpenAI from LLMFactory>, output_schema=JudgeVerdict)`. Prompt variables are passed as keyword arguments (`question`, `answer`, `expected_outcome`, `key_facts`). The judge model must support structured output.
@@ -257,16 +257,14 @@ EVAL_REPEATS=5 uv run python -m evals.run --split full
 - **Experiment metadata**, which is what makes comparisons meaningful: `agent_provider`, `agent_model`, `judge_provider`, `judge_model`, `judge_prompts` (version per judge metric), `agent_contract_sha` (fingerprint of the agent's contract, section 6), `git_sha` and `git_dirty`, `reference_now`, `repeats`, `split`, `families`.
 - **Exit codes:** 0 success, 1 a gate metric failed, 2 setup or configuration error.
 - **Re-grading without re-running the agent:** `client.evaluate("<experiment id>", evaluators=[...])` scores an existing experiment's stored outputs and writes the feedback to it. Use it after a judge prompt change, or to add a new metric to old runs.
-- **Calibration** (section 6) also grades stored turns again, but locally, writing nothing to LangSmith:
+- **Labelling and calibration** (section 6; the commands once 3b-4 is built): `annotate` queues an experiment's runs for human labelling and pulls the labels back into the repo; `calibrate` grades the labelled turns locally, writing nothing to LangSmith:
   ```bash
-  uv run python -m evals.calibrate --experiment <name> --dry-run          # items and judge calls only
-  uv run python -m evals.calibrate --experiment <name> [--metrics tool_selection,...] [--repeats 3] [--out calibration.json]
+  uv run python -m evals.annotate queue --experiment <name> [--metrics ...] [--seed 0] [--dry-run]  # runs to label -> annotation queues
+  uv run python -m evals.annotate pull --experiment <name>                                       # labels -> m1-judges/runs.yaml
+  uv run python -m evals.sync --dataset m1-judges [--prune]                                      # judge dataset -> LangSmith
+  uv run python -m evals.calibrate [--metrics tool_selection,...] [--repeats 3] [--out calibration.json] [--record] [--dry-run]
   ```
-- **Human labelling** (section 6) reads a report written with `--out` and adds the runs worth labelling to one LangSmith annotation queue per judge metric:
-  ```bash
-  uv run python -m evals.annotate --report calibration.json --dry-run      # picks per metric and reason only
-  uv run python -m evals.annotate --report calibration.json [--agreements 5] [--seed 0]
-  ```
+  Until 3b-4, `pull`, `sync --dataset m1-judges` and `--record` don't exist yet, and `calibrate` grades one experiment's human-labelled runs: `calibrate --experiment <name> [--metrics ...] [--repeats 3] [--out calibration.json] [--dry-run]`.
 
 ## 5. Reporting: `report.py`
 After each run, a local summary is built from the result rows (`run`, `example`, `evaluation_results`) that `client.evaluate` returns. Repetitions share an example ID, so they are grouped by it. Runs where a metric didn't apply, or whose evaluator failed, don't count for that metric. Results are read by their evaluator's `kind`: a `measure` keeps its number, everything else is pass/fail.
@@ -286,70 +284,105 @@ After each run, a local summary is built from the result rows (`run`, `example`,
 
 Gate metrics fail the experiment if any run fails a gate. Measures never do.
 
-**Planned with step 3:** judge metrics that aren't calibrated yet are marked as such, and for each reference-based case the report lists where a reference-free judge and its reference-based counterpart disagree (section 6). Evaluator errors are already counted per metric, so a judge outage shows up and isn't hidden in the pass rates.
+**Planned with step 3:** judge metrics that aren't calibrated yet are marked as such (section 6). Evaluator errors are already counted per metric, so a judge outage shows up and isn't hidden in the pass rates.
 
 pass^k is computed locally because LangSmith summary evaluators receive runs and examples, but **not** the per-run feedback. The overall numbers are then attached to the experiment as experiment-level feedback (`client.create_feedback(None, "<metric>:pass^k", score=..., project_id=<experiment id>)`, likewise `:pass_rate` and `:pass@k`, and `<measure>:mean` and `<measure>:p95` for each measure), so they show up in the LangSmith UI too.
 
 ## 6. Judge calibration
-Every judge metric (`answer_correctness` and the step 3 judges) is calibrated before it gates anything. Until then it is reported but gates nothing, and the reference-based metrics stay the regression signal. Calibration uses no hand-built ideal trajectories: its labels come from three sources.
+Every judge metric (`answer_correctness` and the step 3 judges) is checked against human labels before it gates anything. Until then it is reported but gates nothing, and the reference-based metrics stay the regression signal.
 
-1. **The reference-based metrics on the hand-written cases** give labels automatically:
+**Human labels are the only labels.** Steps 3b-1 and 3b-2 also took labels from two cheaper sources, and neither is ground truth:
+- **Silver labels** from the reference-based metrics (`tool_correctness` for `tool_selection`, `argument_correctness` for `argument_quality`, `step_count` against the expected calls for `trajectory_efficiency`). A reference can be wrong (P5-01's contradicted its own expected steps), and a valid path the reference didn't foresee fails it. They are almost all passes, so they say little about how often a judge catches a failure.
+- **Built failures,** made by changing a passing turn in code: drop the eligibility call, `order_id + 1`, repeat the last call. Their mistakes are blunt and easy to catch, so they make TNR look better than it is.
 
-   | Judge metric | Reference-based counterpart |
-   |---|---|
-   | `task_completion` | `answer_correctness` |
-   | `tool_selection` | `tool_correctness` |
-   | `argument_quality` | `argument_correctness` |
-   | `trajectory_efficiency` | `step_count` against the number of expected tool calls |
-   | `faithfulness`, `answer_correctness` | none: human labels only |
+Mixing three sources also needed rules for which one wins (human over built over silver, contested labels, overturned silver values), and they cost more code than the two cheap sources were worth. Step 3b-3 removes both. The reference-based metrics stay regression checks on the hand-written cases.
 
-   These are *silver* labels. A disagreement goes to human review and is not counted against the judge automatically: a different path can be equally valid, and the reference can be the one that's wrong. `trajectory_efficiency` passes when the turn makes at most as many tool calls as expected: fewer calls fail `tool_selection`, not efficiency. Calibration counts the calls from the stored turn (as `step_count` does), so experiments recorded before `step_count` existed get this label too.
-2. **Failing turns built on purpose.** The hand-written cases mostly pass, so on their own they can't show how often a judge catches a failure (TNR). Failing turns are made by changing passing ones: drop the eligibility call but keep the decision, swap the `order_id`, check every item in P8, make the answer contradict the tool's `reason_code`, repeat a lookup. Each change has a known label.
-3. **Human labels** in a LangSmith **annotation queue**, under separate keys (`<metric>_human`): the disagreements from 1, a sample of the agreements, and runs of reference-free cases.
+**The judge dataset** (`evals/datasets/m1-judges/`) holds the labelled turns. As with the eval cases, the repo is the source of truth and LangSmith holds a copy: labels are reviewed in PRs, `sync` uploads them, and `calibrate` reads the local files (with `--record`, it grades the LangSmith copy after checking it matches them).
+- `dataset.yaml`: `description` and `reference_now`. The turns hold absolute dates, so the dataset is tied to one DB build, like `m1`, and `calibrate` refuses to run on another.
+- `runs.yaml`: real runs labelled in an annotation queue. Written by `annotate pull`, never edited by hand.
+- `written.yaml`: turns written by hand, for the failures that real runs rarely produce.
 
-- **Agreement:** `calibrate.py` reports TPR, TNR and Cohen's κ per judge metric, with confidence intervals, because the labelled set is small.
-- **Consistency:** the same stored runs are graded again several times (re-grading, section 4), and the report shows how often verdicts flip. Judge provider, model, temperature and prompt version are fixed per experiment and recorded in its metadata.
-- **Improvement loop:** labelled disagreements become `few_shot_examples` in the next prompt version.
-- **Each judge has its own dataset** (`orderpilot-judge-<metric>`). Inputs are what the judge sees; the expected output is the label; the target is the judge itself. Every prompt change is checked against it before use.
+An item has labels for one or more metrics, and a metric's calibration set is every item labelled for it. Each item names its m1 case, which gives the customer, the question and the reference (`answer_correctness` needs it).
 
-### How 3b-1 is built (done): silver labels and built failures
-`evals/calibrate.py` with the `evals/calibration/` package. Sources 1 and 2 above, no human labels yet (3b-2).
+```yaml
+# runs.yaml, written by `annotate pull`
+- item_id: P4-01#3f2a9c1e04b7          # case id + first 12 hex digits of the run id
+  case_id: P4-01
+  experiment: claude-sonnet-5-5-full-00585d03
+  agent_contract_sha: 4be0c27f91d3      # from the experiment's metadata
+  messages: [...]                       # the turn as the target returned it (OpenAI format)
+  labels:
+    tool_selection: {verdict: true}
+    trajectory_efficiency: {verdict: false, note: "get_order_details added nothing the eligibility check didn't return"}
 
-1. **Stored turns** (`calibration/stored.py`): one query, `client.datasets.experiment_runs.query`, returns the experiment's examples with their runs, each run's outputs and its `feedback_stats` (the `tool_correctness` and `argument_correctness` scores used as labels). Errored runs are left out. The experiment's `reference_now` must match the local database, because the judges see TODAY and the contract built from it.
-2. **Silver items** (`calibration/labels.py`): each stored run labelled by its code counterparts (table above). `answer_correctness` has no counterpart and gets no silver label.
-3. **Built failures** (`calibration/mutations.py`): per case, the first run that passes every silver label is the base, and each mutation that fits it is applied. A mutation breaks one metric (label `False`) and **keeps** the metrics it doesn't touch, which carry the base's label: a judge that fails those is grading outside its rubric.
+# written.yaml, written by hand
+- item_id: P8-01-wrong-item            # case id + the mistake
+  case_id: P8-01
+  calls:                                # run through the real tools when the dataset loads
+    - {name: get_order_details, args: {order_id: 2670}}
+    - {name: check_return_eligibility, args: {order_id: 2670, order_item_ids: [3861]}}   # the shorts, not the jeans
+  answer: "Yes, you can return that item from order 2670 for a refund of 25.00, until 2026-12-01."
+  labels:
+    argument_quality: {verdict: false, note: "checks the shorts; the customer asked about the jeans"}
+    tool_selection: {verdict: true}
+    trajectory_efficiency: {verdict: true}
+```
 
-   | Mutation | Change | Breaks | Keeps |
-   |---|---|---|---|
-   | `drop_eligibility_call` | remove the eligibility call, its result and the AI message that made it; keep the answer | `tool_selection` | `argument_quality`, `trajectory_efficiency` |
-   | `swap_order_id` | `order_id + 1` in every call; results unchanged | `argument_quality` | `tool_selection`, `trajectory_efficiency` |
-   | `check_every_item` | `order_item_ids` = every item `get_order_details` returned (P8) | `argument_quality` | `tool_selection`, `trajectory_efficiency` |
-   | `repeat_call` | the last call and its result again, with new call ids | `trajectory_efficiency` | `tool_selection`, `argument_quality` |
-   | `contradict_decision` | answer states the opposite of `expected_reason_code` | `answer_correctness` | the three trajectory judges |
+**In LangSmith** (`sync --dataset m1-judges`): one dataset, `orderpilot-m1-judges`, with one example per item, upserted by a stable id (`uuid5(item_id)`) and pruned with `--prune`, like `orderpilot-m1`. The same DB-build checks apply.
 
-   Each mutation is unit-tested against the real code counterpart it breaks (`tool_correctness`, `argument_correctness`, `step_count`), so "fail by construction" is the same check the experiments run.
-4. **Grading** (`calibration/grading.py`): every labelled metric of every item is graded `--repeats` times (odd, default 3) through `LLMJudgeEvaluator.grade`, in parallel up to `EVAL_MAX_CONCURRENCY`. A failed judge call is counted as an error, and a grade with an error is left out of the agreement.
-5. **Report** (`calibration/report.py`, `stats.py`): per judge and label source (`silver`, `built`, `human` since 3b-2, `all`), the confusion counts of the majority verdicts, TPR and TNR with 95% Wilson intervals, Cohen's κ with a seeded bootstrap 95% interval (none without a disagreement, where it would collapse to [1, 1]; κ itself is `n/a` when every label has the same value, where it is 0 whatever the judge does), the flip rate across repeats (`n/a` with `--repeats 1`), and every disagreement with the judge's reasoning (built failures first). `--out` writes every grade as JSON, the input for the 3b-2 annotation queue.
+| Item field | LangSmith | Why |
+|---|---|---|
+| question, the turn's messages, the case's reference | example `inputs` | exactly what the judges see |
+| `labels` (verdict per metric) | example `outputs` | the expected output; the judge is the target |
+| `item_id`, `case_id`, file, notes, `experiment`, `agent_contract_sha` | example `metadata` | filters and provenance |
+| the metrics it is labelled for | example splits | `list_examples(splits=["argument_quality"])` is one judge's set |
 
-What the numbers can and can't say: silver labels are almost all pass, so they give TPR but little TNR and an undefined κ; built failures give TNR. `answer_correctness` gets only TNR until human labels arrive. On m1 this is about 42 silver and 46 built items, about 270 judge calls per repeat.
+Written turns are expanded before upload, so LangSmith shows the full turn with its real tool outputs, not the short list of calls. One dataset with a split per metric, rather than one dataset per judge, keeps a turn labelled for three metrics as one example.
 
-### How 3b-2 is built: human labels (PR 1, done)
-`evals/annotate.py` with `calibration/queue.py`; `calibrate` reads the labels back. Source 3 above.
+**What goes in.** Normal turns, edge cases (the day-30/31 boundaries, ambiguous requests, requests with more than one valid path) and known failures. These are not tags on the items: they are what to aim for when picking runs and writing turns. Which file an item is in shows where it came from.
 
-1. **Labels record their source per metric** (`calibration/labels.py`): a `Label` has a value, a source (`silver`, `built`, `human`) and, for a human label, the silver value it replaced. One run can hold a human label for one metric and silver labels for the others. A run with only human labels (all of `answer_correctness`) is an item too.
-2. **Precedence:** human beats built, built beats silver. In practice a human label replaces a run's silver label (built items are never queued), and the old silver value is kept, so the report can say how often the reference was wrong. Annotators who disagree give a score between 0 and 1: that label is *contested*, left out with a warning, and the run's silver label stays. A human fail label also rules a run out as the base of built failures.
-3. **Built items name their base run:** `P4-01#3f2a9c1e04b7+repeat_call`, unique across experiments (the judge datasets of PR 2 need that). All labels of a built item have source `built`, the kept ones too: they hold by construction.
-4. **What gets queued** (`pick_for_review`, pure and seeded), per judge metric:
-   - every run whose judge verdict differs from its silver label;
-   - up to `--agreements` runs per silver value (pass, fail) where the judge agrees, at most one per case, so the agreements are checked too;
-   - one run per case among the runs with no silver label for the metric (`answer_correctness`, and runs whose reference expects no tool calls).
+**How many.** The readiness check below asks for the 95% Wilson lower bounds of TPR and TNR to be at least 0.7. Even with every verdict right, that takes 9 labels of each value (9 of 9 gives 0.70; 5 of 5 only 0.57), and more once the judge misses one. So each metric needs at least about 10 pass and 10 fail labels; aim for 25–30 labelled turns per metric.
 
-   The pools are defined on the silver label, whether or not a human has since replaced it, and runs already labelled are dropped after sampling. Running `annotate` again with the same seed therefore picks the same runs and adds nothing; to label more, raise `--agreements` or change `--seed`. Runs already in the queue are skipped too. Built failures are never queued: they are not real runs, and logging them as runs would put fake traces next to real ones.
-5. **One queue per judge metric** (`orderpilot-label-<metric>`), created on first use. Its rubric has a required pass/fail item, `<metric>_human` (categorical: pass 1, fail 0), and an optional free-text note, `<metric>_human_note`. `annotate` creates both feedback configs if missing. The instructions give the metric's question (`question` on each judge evaluator, the same text as in `metrics.md`) and TODAY. LangSmith shows the experiment's own judge feedback on the run, so blind labelling is up to the annotator: the instructions say to decide before opening the feedback panel.
-6. **Reading labels back:** the annotators' verdicts are run feedback, so `calibrate --experiment` reads them from the `FEEDBACK_STATS` it already loads. The report gets `human` rows and a "Silver labels checked by a human" line per metric (reviewed, overturned, and the overturned items). Disagreements are listed built first (a rubric gap), then human (a judge error), then silver (which may be the label's fault).
-7. **Contract fingerprint:** `run.py` records `agent_contract_sha` (the first 12 hex digits of the SHA-256 of `agent_contract`). `calibrate` warns when an experiment's fingerprint differs from the local one, or wasn't recorded: the judges are given today's contract, so they may grade a run against rules or tools the agent never had (as with `is_stuck` on P1-01).
+### Labelling real runs: `annotate`
+1. **Pick** (`annotate queue --experiment <name>`), per judge metric, from the judge feedback the experiment already holds:
+   - every run the judge failed. Real failures are rare, and a real failure and a wrong fail are both worth a label;
+   - one run per case among the rest, seeded, so normal turns and the judge's passes get checked too. A metric with no judge feedback in the experiment gets one run per case.
 
-**Readiness is judged on human labels only.** Only human labels are ground truth: built failures are easy and would inflate TNR, and silver labels can be wrong (P5-01's reference contradicted its expected steps). The `silver`, `built` and `all` rows stay for context. PR 2 adds the judge datasets and the readiness check, computed on the `human` labels.
+   Runs already labelled or already queued are skipped, so running it again with the same seed adds nothing; `--seed` draws another sample. The experiment's verdicts may come from an older prompt version, but they only decide what is queued, never a label; re-grade the experiment first (section 4) to pick with the current prompt. Known failures come from experiments that have them: an older prompt version or a weaker agent model.
+2. **Label:** one queue per judge metric (`orderpilot-label-<metric>`), created on first use. Its rubric has a required pass/fail item, `<metric>_human` (categorical: pass 1, fail 0), and an optional free-text note, `<metric>_human_note`; `annotate` creates both feedback configs if missing. The instructions give the metric's question (`question` on each judge evaluator, the same text as in `metrics.md`) and TODAY. LangSmith shows the experiment's judge feedback on the run, so the instructions say to decide before opening the feedback panel.
+3. **Pull** (`annotate pull --experiment <name>`): every labelled run of the experiment goes into `runs.yaml` with its labels and notes; an item already there is updated. A label between 0 and 1 means annotators disagreed: it is left out with a warning until they agree.
+
+### Writing turns by hand
+For the failures real runs rarely produce: likely `argument_quality`, and `faithfulness` once it exists.
+- **Real failures first.** A written turn fills a gap that labelled runs leave.
+- **A plausible, subtle mistake:** the `order_id` of another of the customer's orders, the wrong item in a partial return, a guessed value where the agent should have asked. A blunt mistake such as dropping the eligibility call is too easy to catch and props up TNR, as the built failures did.
+- **One mistake per turn,** so its fail label means exactly that mistake.
+- **Labels for the metrics it should still pass,** too: a judge that fails those is grading outside its rubric.
+- **Real tool outputs.** An item lists only the calls and the answer. When the dataset loads, each call runs through the graph's own tools node on a seeded thread (`seed_verified_thread`, then the call as the agent's message, then `invoke(None, config, interrupt_after=["tools"])`; to be checked against langgraph when built), so the outputs match the arguments and their format can't drift. No model is called.
+- **The id names the mistake** (`P8-01-wrong-item`).
+
+### Grading and the report: `calibrate`
+Every item is graded `--repeats` times (odd, default 3) for each metric it is labelled for, through `LLMJudgeEvaluator.grade`, in parallel up to `EVAL_MAX_CONCURRENCY`. The majority verdict is compared with the label. A failed judge call counts as an error and its grade is left out. Per metric the report gives:
+- the label counts: pass, fail, and how many of the fails are written turns;
+- the confusion counts, with "pass" as the positive class;
+- accuracy, precision, fail precision, TPR (recall: the same number) and TNR, each with a 95% Wilson interval. Precision is the share of the judge's passes that a human also passed; fail precision is the share of the judge's fails that a human also failed, the number behind "did a gate fail a good run?"; TNR is the share of real failures the judge catches. Accuracy alone flatters a judge on a set that is mostly passes, which is why TNR and κ sit next to it;
+- Cohen's κ with a seeded bootstrap 95% interval (κ is `n/a` when every label has the same value, where it is 0 whatever the judge does; there is no interval without a disagreement, where it would collapse to [1, 1]);
+- the flip rate across repeats (`n/a` with `--repeats 1`);
+- the readiness verdict, with the thresholds it missed;
+- every disagreement, with the judge's reasoning and the annotator's note.
+
+`--out` writes every grade as JSON; `--dry-run` only counts items and judge calls.
+
+**Recorded as a LangSmith experiment** (`--record`): the grading then runs through `client.evaluate` on `orderpilot-m1-judges`, one experiment per judge metric, with the judge as the target, the metric's split as the data, `--repeats` as `num_repetitions`, and an `agreement` evaluator (the judge's verdict against the label, with the judge's reasoning as the comment). The metadata holds the judge provider, model, prompt version and `agent_contract_sha`, as in `run.py`. Before it starts, `calibrate` checks that the LangSmith copy matches the local files (the same items and labels), so the experiment and the local report describe the same data. The report is built from the result rows as before, and its numbers (accuracy, precision, TPR, TNR, κ, flip rate) are attached as experiment-level feedback, so every judge prompt version is an experiment that can be compared in the UI. Without `--record`, nothing is written to LangSmith.
+
+- **Contract fingerprint.** `run.py` records `agent_contract_sha` (the first 12 hex digits of the SHA-256 of `agent_contract`), and a pulled run keeps it. The judges are given today's contract, so `calibrate` warns about runs recorded under another one, or none: the judge may grade them against rules or tools the agent never had (as with `is_stuck` on P1-01). Written turns are built from today's tools, so they always match.
+- **Readiness** (proposed; confirmed or changed once the first full set is labelled): κ ≥ 0.8, Wilson lower bounds of TPR and TNR ≥ 0.7, and verdicts flipping on at most 10% of items. Turning a ready judge into a gate is a separate decision, recorded in `metrics.md`.
+- **Improving a judge.** A disagreement where the label holds is a rubric gap. The fix is a new prompt version (old ones stay, section 3), graded on the whole dataset before use. The rubric is then tuned on the labels it is measured on, so its numbers are optimistic; the fresh check is the next labelled batch, graded before any further change.
+
+### How it is built
+- **3b-1 and 3b-2 (done):** `calibrate --experiment` with silver labels, built failures and human labels from the annotation queues (`annotate --report`). 3b-3 and 3b-4 replace them.
+- **3b-3, human labels only (done):** removed `calibration/mutations.py`, the silver labels and source precedence in `calibration/labels.py` (a label is now a plain verdict), and the per-source rows in `calibration/report.py`, which now has one block per metric with accuracy, precision and fail precision next to TPR and TNR. `annotate queue --experiment` picks from the experiment's judge feedback instead of a calibration report (a run counts as a judge fail when its score is below 1, i.e. at least one fail verdict). `calibrate --experiment` grades only the human-labelled runs. `stored.py`, `grading.py`, `stats.py` and the queues in `queue.py` stayed.
+- **3b-4, the judge dataset:** `annotate pull`, `m1-judges/` with `runs.yaml` and `written.yaml`, written turns built through the tools node, `sync --dataset m1-judges` (a second loader next to the cases'), `calibrate` reading the dataset instead of an experiment, and the readiness verdict; then `--record`, once the local report works. Then the first labelling round, to the size above.
 
 ## 7. Configuration
 Eval-only settings live in `evals/settings.py`: `EvalSettings(BaseSettings)` with `env_prefix="EVAL_"`, the same `.env` file (`PROJECT_ROOT / ".env"`), and the `eval_settings` singleton.
@@ -374,8 +407,9 @@ Tests live in `tests/`, use pytest-mock, and never call a real LLM:
 - **Trajectory metrics:** the real openevals matcher on hand-built OpenAI-format turns: missing, extra and reordered calls, wrong and extra arguments, strict values, the comment.
 - **`reason_code` and `step_count`:** expected and other codes, the last result after a retry, other tools' results ignored, no result, unreadable content; tool and model calls counted; no measure on an errored run.
 - **Trajectory judges** (step 3a): openevals' trajectory judge is mocked; checks that the judge receives exactly `today`, `contract` and the turn and nothing from the reference or metadata, the score and comment mapping, the shared error policy, that every v1 prompt fills, the LangSmith contract, and that the factory builds the contract once, only for trajectory judges.
-- **Calibration** (step 3b-1): each mutation breaks its real code counterpart and leaves the base turn untouched; silver labels and base turns; Wilson, κ and its bootstrap on hand-computed tables; majority verdicts, flips and errors; stored-run loading with a mocked client; the command with mocked judges (`--dry-run` builds none).
-- **Human labels** (step 3b-2): a human label replaces the silver one and keeps it; contested labels are left out; built ids name their base run; `human` rows and overturned silver labels in the report; a saved report reads back and an old one is refused; the contract warning. Picking: every disagreement, seeded one-per-case samples, unlabelled metrics, labelled runs skipped, the same picks on a rerun, built items never picked. Queues with a mocked client: feedback configs only when missing, a queue reused by name or created with its rubric, queued runs skipped, run keys sent through the async `items.create`, `--dry-run` writes nothing.
+- **Calibration** (steps 3b-3, 3b-4): accuracy, precision, fail precision, TPR, TNR, Wilson, κ and its bootstrap on hand-computed tables; with `--record`, a mocked client gets one `evaluate` call per metric on its split, a remote copy that differs from the local files is refused, and the summary goes in as experiment feedback; majority verdicts, flips and errors; readiness on hand-built results; the contract warning; the command with mocked judges (`--dry-run` builds none).
+- **Labelling:** picking (every judge fail, seeded one-per-case samples, metrics without judge feedback, labelled and queued runs skipped, the same picks on a rerun); queues with a mocked client (feedback configs only when missing, a queue reused by name or created with its rubric, run keys sent through the async `items.create`, `--dry-run` writes nothing); pull (labels and notes written, an existing item updated, contested labels left out).
+- **Judge dataset:** items load into turns with their case's question and reference; unknown cases and metrics and a wrong DB build are refused; written turns get the real tool outputs for their arguments (real DB, no model); sync with a mocked client maps each item to inputs, outputs, metadata and splits, upserts by stable id and prunes.
 - **`agent_contract`** (no mocks): it holds the rendered system prompt and every tool with its parameters, and no injected `runtime`.
 - **Dataset checks:** unknown metrics, missing required reference fields, unknown tools and arguments (including injected ones such as `runtime`), unknown reason codes and reason codes from unknown tools are refused.
 - **Target:** only this turn's messages are returned.
@@ -393,6 +427,7 @@ evals/
 ├── judge.py                 # build_judge() via LLMFactory
 ├── cases.py                 # EvalCase model, YAML loader, DB-build check
 ├── datasets/m1/             # dataset.yaml, P.yaml, L.yaml: hand-written cases
+├── datasets/m1-judges/      # dataset.yaml, runs.yaml (pulled human labels), written.yaml (hand-written turns)
 ├── sync.py                  # repo → LangSmith upsert
 ├── target.py                # AgentTarget, seed_verified_thread, verified_history
 ├── evaluators/              # grouped by grader type; base.py (Evaluator, error policy), factory.py,
@@ -405,11 +440,11 @@ evals/
 │                            # argument_quality, trajectory_efficiency
 ├── run.py                   # client.evaluate() entrypoint
 ├── report.py                # pass rate, pass^k, flaky, measures, latency; attaches experiment feedback
-├── calibrate.py             # judge agreement with labels: python -m evals.calibrate
-├── annotate.py              # runs to label -> annotation queues: python -m evals.annotate
-└── calibration/             # stored.py (stored turns), labels.py (silver and human labels),
-                             # mutations.py (built failures), grading.py, stats.py (Wilson, kappa),
-                             # report.py, queue.py (picking runs, annotation queues)
+├── calibrate.py             # judge agreement with human labels: python -m evals.calibrate
+├── annotate.py              # annotation queues (queue) and labels into the repo (pull)
+└── calibration/             # stored.py (stored runs), dataset.py (judge dataset, written turns),
+                             # grading.py, stats.py (Wilson, kappa), report.py,
+                             # queue.py (picking runs, annotation queues)
 ```
 **Dependencies:** the `evals` dependency group (`langsmith`, `openevals`, `pyyaml`, `types-PyYAML`), installed by default. These are declared explicitly even where they arrive indirectly. Step 2 needs no new dependency: trajectory match is in `openevals.trajectory`.
 
@@ -420,7 +455,7 @@ The full list of planned metrics, grouped by dimension, is in [`metrics.md`](met
 |---|---|
 | **1** | Pipeline end to end, `answer_correctness`, report (P plus L1, L3, L5, L6). Done |
 | **2** | Reference-based trajectory and decisions (code): `tool_correctness`, `argument_correctness` (openevals trajectory match), `reason_code`, and the reference-free `step_count` (measure). Done |
-| 3 | Reference-free judges and calibration, run next to the reference-based metrics on m1 (section 3). **3a, done:** `tool_selection`, `argument_quality`, `trajectory_efficiency` and the agent's contract. **3b:** calibration of every judge, `answer_correctness` included (section 6). **3b-1, done:** silver labels, built failures, `calibrate.py`. **3b-2:** annotation queue and human labels (PR 1, done: `evals.annotate`), judge datasets and readiness (PR 2). **3c:** `task_completion`, `faithfulness` |
+| 3 | Reference-free judges and calibration, run next to the reference-based metrics on m1 (section 3). **3a, done:** `tool_selection`, `argument_quality`, `trajectory_efficiency` and the agent's contract. **3b:** calibration of every judge against human labels, `answer_correctness` included (section 6). **3b-1, done:** silver labels, built failures, `calibrate.py`. **3b-2, done:** annotation queues and human labels (`evals.annotate`). **3b-3, done:** human labels only (silver labels and built failures removed; accuracy, precision and fail precision in the report). **3b-4:** the judge dataset (`m1-judges`: pulled labels, hand-written turns) and the readiness verdict. **3c:** `task_completion`, `faithfulness` |
 | 4 | Code invariants and behaviour: leak scan and the other gates (`kind="gate"`), `grounded_facts`; clarification and refusal rubrics (AM, L2, S); AU with unverified starts. New cases are reference-free unless a regression case is needed |
 | 5 | Multi-turn: openevals simulated user (AU3, AM1 follow-ups), graded by the reference-free judges over the whole conversation |
 | M2 | DB-state grading on a fresh DB copy per example (W1–W8) |
@@ -456,6 +491,6 @@ The full list of planned metrics, grouped by dimension, is in [`metrics.md`](met
 
 ## Open questions
 - k and concurrency defaults, once the cost per run is known.
-- What judge–human agreement (κ) counts as "acceptable" before a judge metric gates anything. Proposed for PR 2, on human labels only: κ ≥ 0.8, Wilson lower bounds of TPR and TNR ≥ 0.7, at least 5 human fail labels, flips ≤ 10%.
+- Whether the readiness thresholds proposed in section 6 (κ ≥ 0.8, Wilson lower bounds of TPR and TNR ≥ 0.7, flips ≤ 10%) are right, once the first full set is labelled.
 - Whether a calibrated `faithfulness` judge should become a gate next to the code check `grounded_facts`, or stay a score.
 - **Outside the evals:** `Command(update=...)` and `threads.update_state` on the LangGraph server can set `user_id` directly, and `langgraph.json` has no auth. Rule 2 holds for the `input` path only. This needs a decision before any deployment (e.g. LangGraph custom auth).
