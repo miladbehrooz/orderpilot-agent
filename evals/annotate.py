@@ -204,12 +204,12 @@ def pull_labels(args: PullArgs, client: Client, repo: OrderRepository) -> None:
         meta.reference_now, repo.reference_now(), source=f"Judge dataset {directory.name}"
     )
     experiment = load_checked_experiment(client, args.experiment, repo)
-    labelled = [
-        turn.run_id
+    labelled = {
+        turn.run_id: [metric for metric in metrics if human_key(metric) in turn.feedback]
         for turn in experiment.turns
-        if any(human_key(metric) in turn.feedback for metric in metrics)
-    ]
-    pulled = pulled_items(experiment, metrics, read_notes(client, labelled, metrics))
+    }
+    labelled = {run_id: labels for run_id, labels in labelled.items() if labels}
+    pulled = pulled_items(experiment, metrics, read_notes(client, labelled))
     existing = read_runs(directory)
     known = {item.item_id for item in existing}
     path = write_runs(directory, merge_runs(existing, pulled))

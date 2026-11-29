@@ -174,6 +174,7 @@ def test_new_queue_gets_question_and_today(mocker: MockerFixture) -> None:
     assert kwargs["name"] == "orderpilot-label-tool_selection"
     assert "Question: Were suitable tools called?" in kwargs["rubric_instructions"]
     assert "Today is 2026-11-12" in kwargs["rubric_instructions"]
+    assert "say why in tool_selection_human_note" in kwargs["rubric_instructions"]
     assert [(i["feedback_key"], i["is_required"]) for i in kwargs["rubric_items"]] == [
         ("tool_selection_human", True),
         ("tool_selection_human_note", False),
@@ -333,7 +334,7 @@ def test_parse_args_pull_defaults_to_m1_judges() -> None:
 
 
 def test_read_notes_takes_the_value_or_the_comment(mocker: MockerFixture) -> None:
-    """A note's text is its value, or its comment; empty notes and other keys are dropped.
+    """A metric's note is its value, or its comment; empty notes and other runs are dropped.
 
     Args:
         mocker: Pytest-mock fixture.
@@ -346,17 +347,57 @@ def test_read_notes_takes_the_value_or_the_comment(mocker: MockerFixture) -> Non
         ),
         mocker.Mock(key="argument_quality_human_note", run_id=run_a, value=None, comment="Id."),
         mocker.Mock(key="tool_selection_human_note", run_id=run_b, value="", comment=None),
+        mocker.Mock(key="tool_selection_human_note", run_id=uuid4(), value="Other.", comment=None),
     ]
-    notes = read_notes(client, [str(run_a), str(run_b)], ["tool_selection", "argument_quality"])
-    assert notes == {
+    labelled = {
+        str(run_a): ["tool_selection", "argument_quality"],
+        str(run_b): ["tool_selection"],
+    }
+    assert read_notes(client, labelled) == {
         (str(run_a), "tool_selection"): "Wrong tool.",
         (str(run_a), "argument_quality"): "Id.",
     }
     client.list_feedback.assert_called_once_with(
         run_ids=[str(run_a), str(run_b)],
-        feedback_key=["tool_selection_human_note", "argument_quality_human_note"],
+        feedback_key=["argument_quality_human_note", "tool_selection_human_note", "note"],
     )
-    assert read_notes(client, [], ["tool_selection"]) == {}
+    assert read_notes(client, {}) == {}
+
+
+def test_general_note_counts_for_a_run_labelled_for_one_metric(mocker: MockerFixture) -> None:
+    """LangSmith's built-in note box names no metric; with one label it can only mean that one.
+
+    Args:
+        mocker: Pytest-mock fixture.
+    """
+    run_id = uuid4()
+    client = mocker.create_autospec(Client, instance=True)
+    client.list_feedback.return_value = [
+        mocker.Mock(key="note", run_id=run_id, value=None, comment="looks good"),
+        mocker.Mock(
+            key="argument_quality_human_note", run_id=run_id, value="Right id.", comment=None
+        ),
+    ]
+    notes = read_notes(client, {str(run_id): ["argument_quality"]})
+    assert notes == {(str(run_id), "argument_quality"): "looks good / Right id."}
+
+
+def test_general_note_on_a_run_labelled_for_several_metrics_is_left_out(
+    mocker: MockerFixture,
+) -> None:
+    """Which metric a general note is about can't be told, so it is warned about, not guessed.
+
+    Args:
+        mocker: Pytest-mock fixture.
+    """
+    logger = mocker.patch.object(queue_module, "logger", autospec=True)
+    run_id = uuid4()
+    client = mocker.create_autospec(Client, instance=True)
+    client.list_feedback.return_value = [
+        mocker.Mock(key="note", run_id=run_id, value=None, comment="looks good")
+    ]
+    assert read_notes(client, {str(run_id): ["tool_selection", "argument_quality"]}) == {}
+    logger.warning.assert_called_once()
 
 
 @pytest.fixture
@@ -418,8 +459,8 @@ def test_pull_writes_the_labelled_runs_with_their_notes(
     """
     argv = ["pull", "--experiment", "exp", "--metrics", "tool_selection"]
     assert annotate_module.main(argv) == 0
-    (_, run_ids, _) = offline_pull["read_notes"].call_args.args
-    assert run_ids == ["019a1f08-0b2c-7d3e-8f40-a1b2c3d4e5f6"]
+    (_, labelled) = offline_pull["read_notes"].call_args.args
+    assert labelled == {"019a1f08-0b2c-7d3e-8f40-a1b2c3d4e5f6": ["tool_selection"]}
     (item,) = read_runs(offline_pull["dataset_dir"].return_value)
     assert (item.item_id, item.experiment, item.agent_contract_sha) == (
         "P4-01#a1b2c3d4e5f6",

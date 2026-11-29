@@ -12,7 +12,7 @@ Queues hold runs (and threads), never dataset examples. Adding items goes throug
 
 import asyncio
 import random
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Literal
 from uuid import UUID
@@ -23,6 +23,7 @@ from langsmith.types.annotation_queues.item_create_params import Item
 
 from evals.calibration.labels import human_key, note_key
 from evals.calibration.stored import StoredTurn
+from orderpilot.observability import logger
 
 ReviewReason = Literal["judge_fail", "sample"]
 """Why a run was picked: the experiment's judge failed it at least once, or it is its case's
@@ -179,7 +180,9 @@ def ensure_queue(client: Client, metric: str, question: str, today: str) -> UUID
         f"Today is {today} for every run in this queue; count days from it.\n"
         "Answer this question only; each metric has its own queue.\n"
         "Decide before you open the feedback panel: it shows the judge's verdict.\n"
-        "On a fail, say why in the note."
+        f"On a fail, say why in {note_key(metric)}, this metric's own note field: the "
+        "general note box names no metric, so it only counts when the run is in no other "
+        "labelling queue."
     )
     created = client.create_annotation_queue(
         name=queue_name(metric),
@@ -210,31 +213,50 @@ def queued_run_ids(client: Client, queue_id: UUID) -> set[str]:
     return {str(run.id) for run in client.list_runs_from_annotation_queue(queue_id)}
 
 
-def read_notes(
-    client: Client, run_ids: Sequence[str], metrics: Sequence[str]
-) -> dict[tuple[str, str], str]:
-    """Return the annotators' notes on runs, per metric.
+def read_notes(client: Client, labelled: Mapping[str, Sequence[str]]) -> dict[tuple[str, str], str]:
+    """Return the annotators' notes on labelled runs, per metric.
 
-    A note is free-text feedback under ``<metric>_human_note``; its text is the feedback's
-    ``value``, or its ``comment`` where a client wrote it there.
+    A note comes from one of two places in the queue:
+
+    - the metric's own note field, ``<metric>_human_note`` (its text is the feedback's
+      ``value``, or its ``comment``);
+    - LangSmith's built-in note box (feedback key ``note``, text in ``comment``). It names
+      no metric and no queue, so it is given to a run's label only when the run has a
+      human label for one metric; with several it can't be placed, and a warning says so.
+
+    Several notes on one label (e.g. from two annotators) are joined.
 
     Args:
         client: LangSmith client.
-        run_ids: The runs whose notes to read.
-        metrics: Judge metrics.
+        labelled: Run id to the judge metrics it has a human label for.
 
     Returns:
-        ``(run id, metric)`` to the note, for each non-empty note.
+        ``(run id, metric)`` to the note, for each label with a non-empty note.
     """
-    if not run_ids:
+    if not labelled:
         return {}
-    keys = {note_key(metric): metric for metric in metrics}
-    notes: dict[tuple[str, str], str] = {}
-    for feedback in client.list_feedback(run_ids=list(run_ids), feedback_key=list(keys)):
+    general = "note"
+    metrics = {metric for run_metrics in labelled.values() for metric in run_metrics}
+    keys = {note_key(metric): metric for metric in sorted(metrics)}
+    found: dict[tuple[str, str], list[str]] = {}
+    for feedback in client.list_feedback(run_ids=list(labelled), feedback_key=[*keys, general]):
         text = feedback.value if isinstance(feedback.value, str) else feedback.comment
-        if feedback.run_id is not None and feedback.key in keys and text:
-            notes[(str(feedback.run_id), keys[feedback.key])] = text
-    return notes
+        run_id = str(feedback.run_id)
+        if not text or feedback.run_id is None or run_id not in labelled:
+            continue
+        if feedback.key in keys:
+            found.setdefault((run_id, keys[feedback.key]), []).append(text)
+        elif feedback.key == general and len(labelled[run_id]) == 1:
+            found.setdefault((run_id, labelled[run_id][0]), []).append(text)
+        elif feedback.key == general:
+            logger.warning(
+                "Run {} has a note in the general note box but labels for {}: it can't be "
+                "told which metric it is about, so it is left out. Write it in the "
+                "metric's own note field instead.",
+                run_id,
+                ", ".join(labelled[run_id]),
+            )
+    return {key: " / ".join(texts) for key, texts in found.items()}
 
 
 def add_runs(client: Client, queue_id: UUID, runs: Sequence[StoredTurn]) -> None:
