@@ -16,7 +16,7 @@ If code and docs disagree, ask before changing either.
 - Python 3.11+, LangChain + LangGraph, SQLite (stdlib `sqlite3`)
 - LangChain/LangGraph APIs change often: check the current docs before using an API, don't rely on memory.
 - Keep dependencies minimal.
-- Evals: LangSmith runs them (datasets, experiments); metrics are our own evaluator classes, using openevals for the generic parts (LLM-as-judge; trajectory match and trajectory judge in `openevals.trajectory`). Hybrid strategy: reference-free judges are the primary quality metrics, code invariants are the gates, and hand-written references are kept for regression and judge calibration. Judge model on OpenAI via `LLMFactory`. See `docs/evals.md`.
+- Evals: LangSmith runs them (datasets, experiments); metrics are our own evaluator classes, using openevals for the generic parts (LLM-as-judge; trajectory match and trajectory judge in `openevals.trajectory`). Hybrid strategy: reference-free judges are the primary quality metrics, code invariants are the gates, hand-written references are kept for regression, and the judges are calibrated against human labels only (real runs plus hand-written failing turns). Judge model on OpenAI via `LLMFactory`. See `docs/evals.md`.
 
 ## Non-negotiable design rules
 1. **Business rules and date maths live in tool code**, never only in prompts. Tools return a decision, a `reason_code` and the supporting numbers; the LLM only explains them.
@@ -77,8 +77,8 @@ uv run langgraph dev                      # local agent server + Studio (see REA
 uv run python -m orderpilot               # terminal chat with the agent
 uv run python -m evals.sync --dataset m1  # eval cases (evals/datasets/m1) -> LangSmith dataset
 uv run python -m evals.run --split smoke  # run an eval experiment (EVAL_REPEATS=k runs per case)
-uv run python -m evals.calibrate --experiment <name> --out cal.json  # judge agreement with labels
-uv run python -m evals.annotate --report cal.json [--dry-run]       # runs to label -> annotation queues
+uv run python -m evals.annotate queue --experiment <name> [--dry-run]  # runs to label -> annotation queues
+uv run python -m evals.calibrate --experiment <name> --out cal.json     # judge agreement with human labels
 ```
 
 ## Coding style

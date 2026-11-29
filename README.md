@@ -71,8 +71,8 @@ in practice: on the same questions many times, against known correct answers.
   and results included) and the agent's own rules, and grade it without a golden
   trajectory: tool selection, arguments and efficiency now, task completion and
   faithfulness to the tool results next. Rules that must never break (authentication, one
-  customer never seeing another's data) stay **code checks**. The hand-written cases are kept as regression tests
-  and as labels to calibrate the judges. See [docs/evals.md](docs/evals.md) and
+  customer never seeing another's data) stay **code checks**. The hand-written cases are kept as regression tests,
+  and the judges are calibrated against human labels. See [docs/evals.md](docs/evals.md) and
   [docs/metrics.md](docs/metrics.md).
 
 - **Reliability, not luck:** every case runs *k* times. The report shows the pass rate,
@@ -162,12 +162,15 @@ Each case is one question from an already-verified customer. The report is print
 overall numbers are attached to the experiment in LangSmith. `sync` and `run` refuse to
 start if the database was built with a different `--today` than the dataset expects.
 
-To check how far the LLM judges can be trusted, grade a stored experiment again (no agent
-runs, nothing written to LangSmith) against the code metrics' verdicts and against failing
-turns built on purpose:
+To check how far the LLM judges can be trusted, label runs by hand and grade them again
+against those labels. `annotate` adds an experiment's runs worth labelling (every run a
+judge failed, and one run per case) to a LangSmith annotation queue per judge; `calibrate`
+then grades the labelled runs again (no agent runs, nothing written to LangSmith):
 ```bash
-uv run python -m evals.calibrate --experiment <experiment name> --dry-run   # counts and cost
-uv run python -m evals.calibrate --experiment <experiment name>             # TPR, TNR, κ, flips
+uv run python -m evals.annotate queue --experiment <experiment name> --dry-run  # what would be queued
+uv run python -m evals.annotate queue --experiment <experiment name>            # fill the queues
+uv run python -m evals.calibrate --experiment <experiment name> --dry-run       # counts and cost
+uv run python -m evals.calibrate --experiment <experiment name>                 # accuracy, precision, TPR, TNR, κ, flips
 ```
 
 ## Development
@@ -190,7 +193,7 @@ uv run pre-commit install                       # run the checks on every commit
 **Next: evaluation**
 - [x] Reference-free LLM judges of the trajectory: tool selection, argument quality, efficiency
 - [ ] Reference-free LLM judges of the answer: task completion, faithfulness to tool results
-- [x] Calibration tooling: each judge's agreement (TPR, TNR, κ, flip rate) with the code metrics' labels and with failing turns built on purpose
+- [x] Calibration tooling: annotation queues for human labels, and each judge's agreement with them (accuracy, precision, TPR, TNR, κ, flip rate)
 - [ ] Calibrate every judge with human labels and its own dataset, before it gates anything
 - [ ] Safety gates in code: no data leaks, no internal IDs, auth before data, prompt-injection cases
 - [ ] Multi-turn conversations with a simulated customer
