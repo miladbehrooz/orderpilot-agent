@@ -11,6 +11,61 @@ don't know the project; the evidence line at the end points to the experiments b
 
 ---
 
+## A new rule for the agent made a second grader count the same mistake
+
+_2026-11-28_
+
+The suite has several AI graders, each answering one question about a turn. One asks
+whether the agent chose the right tools. Another asks whether it wasted steps. Before we
+trust a grader to block a release, we test it: we grade stored runs whose right answer we
+already know and count how often the grader agrees. Each run is graded three times, to
+see whether the grader gives the same answer when asked again.
+
+The tool-choice grader failed 11 of 50 good runs. All 11 were return questions where the
+agent had made the extra order lookup from the story below. The waste grader had already
+caught all 15 of those extra lookups, so the same mistake was being counted twice. The
+tool-choice grader was also unsure of itself: on 22% of the runs its three answers didn't
+match.
+
+Its instructions said not to judge extra calls; that is the waste grader's job. But the
+graders read the agent's own instructions too, and after the story below those say: "for
+a question about a whole order, call only the eligibility tool". The grader read that line
+two ways. Sometimes it treated the line as being about extra calls and passed the run.
+Sometimes it treated it as a required step that the agent had broken, and failed the
+run. Which reading it picked was a coin toss. There was a second problem: these runs were
+recorded before that line existed, so the grader was holding the agent to a rule it had
+never been given.
+
+We gave the tool-choice grader a new version of its instructions with one paragraph
+added: only a missing, misused or out-of-order call fails this check, and a rule that
+limits calls is about extra calls, which the waste grader covers. On the same 50 runs it
+now passes all of them and gives the same answer every time. It still catches every
+failure we built by deleting a required call. On a newer run, made after the agent got
+the rule, the result was the same.
+
+**Lessons:**
+- When you change an agent's instructions, you change its graders too: they read the
+  same instructions. A rule written to stop wasted steps leaked into the grader for tool
+  choice.
+- Grade each run more than once. The 22% of runs where the grader disagreed with itself
+  pointed to an unclear rubric before anyone labelled a single run.
+- Grading old runs against today's instructions holds the agent to rules it never had.
+  Every new experiment now records a fingerprint of the agent's instructions and tools,
+  and calibration warns when it differs from the current one.
+
+_Evidence: `tool_selection` calibration, 3 verdicts per item, judge `gpt-6-luna`. v1 on
+`claude-sonnet-5-5-full-00585d03` (recorded before the "call only the eligibility tool"
+rule): 39 of 50 silver passes (TPR 0.78), all 11 misses on P4-01, P5-01 and P6-01 runs with
+the extra `get_order_details`, flip rate 22%, 7 of 7 built failures caught;
+`trajectory_efficiency` v2 failed all 15 extra lookups on the same runs. v2 on the same
+experiment: 50 of 50 (TPR 1.00 [0.93, 1.00]), 7 of 7 built, 0% flips, 0 disagreements. v2
+on `claude-sonnet-5-5-full-efa0534f` (after the rule): 50 of 50, 10 of 10 built, 0% flips.
+Labels are silver (from `tool_correctness`) and built, not human, and the silver labels
+are all passes, so κ is reported as n/a there; the judge's TNR still rests on built
+failures only._
+
+---
+
 ## We blamed the agent's habit. Half of it was a missing fact
 
 _2026-11-24_

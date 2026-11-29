@@ -83,6 +83,19 @@ def test_kappa_is_undefined_without_variation() -> None:
     assert kappa_interval([(True, True)] * 5) is None
 
 
+def test_kappa_is_undefined_when_every_label_is_the_same() -> None:
+    """With only pass labels kappa is 0 whatever the judge does, so it isn't reported."""
+    pairs = [(True, True)] * 39 + [(True, False)] * 11
+    assert cohen_kappa(pairs) is None
+    assert kappa_interval(pairs) is None
+
+
+def test_kappa_of_a_judge_that_always_passes_is_zero() -> None:
+    """Labels vary but every verdict passes: no better than chance, so kappa 0."""
+    pairs = [(True, True)] * 8 + [(False, True)] * 2
+    assert cohen_kappa(pairs) == 0.0
+
+
 def test_kappa_interval_is_reproducible_and_contains_kappa() -> None:
     """The same seed gives the same interval, and it brackets the point estimate."""
     pairs = [(True, True)] * 8 + [(True, False)] * 2 + [(False, False)] * 6 + [(False, True)] * 1

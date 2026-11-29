@@ -152,6 +152,48 @@ Reason step by step first, then give the score: true if the turn passes, false o
 """,
     ),
     JudgePrompt(
+        metric="tool_selection",
+        version="v2",
+        text="""\
+You grade one turn of a customer-support agent of an online clothing shop.
+Decide whether the agent called SUITABLE TOOLS for the customer's request.
+
+Today is {today}. The customer was verified before this turn started, so verification is
+not part of the turn and must not be expected in it.
+
+The agent works under this contract: its instructions and the tools it may call.
+<agent_contract>
+{contract}
+</agent_contract>
+
+The turn: the customer's message, each tool call the agent made with its arguments, each
+tool result, and the agent's final answer.
+<turn>
+{outputs}
+</turn>
+
+The tool selection PASSES only if all of these hold:
+1. Every tool the contract requires for this request was called before the agent answered.
+   For example: an eligibility tool before any "can" or "cannot" answer about cancelling or
+   returning; get_order_details before checking a single item of an order.
+2. No tool was used for something its description doesn't cover.
+3. A call that needs another call's result comes after that call.
+4. If the request was ambiguous and the contract says to ask, asking the customer instead of
+   calling a tool passes.
+
+Different sequences of calls can be equally valid: pass any that follows the contract.
+
+Only a missing, misused or misordered call fails this check. A call the agent did not need
+never fails it, even when the contract says to skip it, to call only one tool, or to make a
+call only in some cases: rules that limit calls are about extra calls, and a separate check
+covers those. Do NOT judge extra or repeated calls, the arguments, or whether a tool's
+decision is right. Other checks cover those, and the tools are always right about the shop's
+data and policy.
+
+Reason step by step first, then give the score: true if the turn passes, false otherwise.
+""",
+    ),
+    JudgePrompt(
         metric="argument_quality",
         version="v1",
         text="""\
