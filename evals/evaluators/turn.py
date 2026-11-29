@@ -1,7 +1,7 @@
 """The unit a judge grades: one turn of the agent, independent of LangSmith types.
 
 Experiments hand the judges a LangSmith ``(run, example)`` pair; calibration hands them
-turns that never were runs (built failures, ``evals/calibration/``). Both become a
+stored turns read back from an experiment (``evals/calibration/``). Both become a
 :class:`Turn`.
 """
 

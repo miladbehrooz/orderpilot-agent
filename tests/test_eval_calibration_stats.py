@@ -1,43 +1,38 @@
-"""Agreement maths and the calibration report: Wilson, kappa, majority verdicts, flips."""
+"""Agreement maths and the calibration report: Wilson, kappa, rates, majority verdicts, flips."""
 
 import json
-from pathlib import Path
 
 import pytest
 
 from evals.calibration.grading import Grade
-from evals.calibration.labels import Label, LabelledTurn
+from evals.calibration.labels import LabelledTurn
 from evals.calibration.report import (
+    CalibrationReport,
+    Rate,
     agreement,
     format_counts,
     format_report,
-    load_report,
     summarize,
 )
 from evals.calibration.stats import cohen_kappa, kappa_interval, wilson
-from evals.errors import EvalSetupError
 from evals.evaluators import Turn
 
 
 def _grade(
     label: bool,
     verdicts: tuple[bool, ...],
-    source: str = "built",
     metric: str = "tool_selection",
     errors: int = 0,
-    item_id: str = "P3-01+x",
-    silver: bool | None = None,
+    item_id: str = "P3-01#a",
 ) -> Grade:
     """Build a grade.
 
     Args:
-        label: Expected verdict.
+        label: The human label.
         verdicts: The judge's verdicts.
-        source: Label source.
         metric: Judge metric.
         errors: Failed judge calls.
         item_id: The item.
-        silver: The silver label a human label replaced, if any.
 
     Returns:
         The grade, with one reasoning per verdict.
@@ -46,13 +41,30 @@ def _grade(
         item_id=item_id,
         case_id=item_id[:5],
         run_id=f"run-{item_id}",
-        source=source,  # type: ignore[arg-type]
         metric=metric,
         label=label,
         verdicts=verdicts,
         reasonings=tuple(f"reason {i}" for i in range(len(verdicts))),
         errors=errors,
-        silver=silver,
+    )
+
+
+def _report(grades: list[Grade], repeats: int = 3) -> CalibrationReport:
+    """Summarise grades of ``tool_selection`` and ``argument_quality``.
+
+    Args:
+        grades: The grades.
+        repeats: Verdicts per item and metric.
+
+    Returns:
+        The report.
+    """
+    return summarize(
+        grades,
+        experiment="exp",
+        judge={"provider": "openai", "model": "m", "temperature": None},
+        prompt_versions={"tool_selection": "v2", "argument_quality": "v2"},
+        repeats=repeats,
     )
 
 
@@ -115,18 +127,10 @@ def test_perfect_agreement_has_kappa_but_no_interval() -> None:
 
 def test_single_verdicts_have_no_flip_rate() -> None:
     """With one verdict per item nothing can flip, so the flip rate is not reported as 0%."""
-    grades = [_grade(True, (True,)), _grade(False, (False,))]
-    row = agreement(grades, "tool_selection", "all")
+    grades = [_grade(True, (True,)), _grade(False, (False,), item_id="P3-01#b")]
+    row = agreement(grades, "tool_selection")
     assert (row.flip_rate, row.kappa, row.kappa_ci) == (None, 1.0, None)
-    report = summarize(
-        grades,
-        experiment="exp",
-        judge={"provider": "openai"},
-        prompt_versions={"tool_selection": "v1"},
-        repeats=1,
-    )
-    (all_row,) = [line for line in format_report(report).splitlines() if " all " in line]
-    assert all_row.split()[-3:] == ["1.00", "n/a", "0"]
+    assert "flips n/a, errors 0" in format_report(_report(grades, repeats=1))
 
 
 def test_grade_uses_the_majority_verdict_and_notices_flips() -> None:
@@ -139,187 +143,93 @@ def test_grade_uses_the_majority_verdict_and_notices_flips() -> None:
 def test_agreement_counts_majority_verdicts_and_leaves_out_errors() -> None:
     """Confusion counts come from majority verdicts; a grade with errors only counts as one."""
     grades = [
-        _grade(True, (True, True, True), source="silver"),
+        _grade(True, (True, True, True)),
         _grade(False, (False, False, True)),
         _grade(False, (True, True, True)),
         _grade(True, (True, True), errors=1),
         _grade(True, (False, False, False), metric="argument_quality"),
     ]
-    row = agreement(grades, "tool_selection", "all")
+    row = agreement(grades, "tool_selection")
     assert (row.items, row.tp, row.fn, row.tn, row.fp, row.errors) == (3, 1, 0, 1, 1, 1)
-    assert row.tpr is not None and row.tpr.value == 1.0
-    assert row.tnr is not None and row.tnr.value == 0.5
     assert row.flip_rate == pytest.approx(1 / 3)
-    built = agreement(grades, "tool_selection", "built")
-    assert (built.items, built.tpr) == (2, None)
 
 
-def test_report_has_rows_only_where_grades_exist_and_lists_disagreements() -> None:
-    """Per metric: a row per source with grades and one over both; misses built first."""
-    grades = [
-        _grade(True, (False, False, False), source="silver", item_id="P3-01#aaaa"),
-        _grade(False, (True, True, True), item_id="P3-01+swap_order_id"),
-        _grade(False, (False, False, False), metric="argument_quality"),
-    ]
-    report = summarize(
-        grades,
-        experiment="exp",
-        judge={"provider": "openai", "model": "m", "temperature": None},
-        prompt_versions={"tool_selection": "v1", "argument_quality": "v2"},
-        repeats=3,
+def test_rates_on_a_hand_computed_table() -> None:
+    """TP 6, FN 1, TN 3, FP 2: each rate is its share, with the Wilson interval of that share."""
+    grades = (
+        [_grade(True, (True,) * 3)] * 6
+        + [_grade(True, (False,) * 3)]
+        + [_grade(False, (False,) * 3)] * 3
+        + [_grade(False, (True,) * 3)] * 2
     )
-    assert [(a.metric, a.source) for a in report.agreements] == [
-        ("tool_selection", "silver"),
-        ("tool_selection", "built"),
-        ("tool_selection", "all"),
-        ("argument_quality", "built"),
-        ("argument_quality", "all"),
+    row = agreement(grades, "tool_selection")
+    expected = {
+        "accuracy": (9, 12),
+        "precision": (6, 8),
+        "fail_precision": (3, 4),
+        "tpr": (6, 7),
+        "tnr": (3, 5),
+    }
+    for name, (successes, n) in expected.items():
+        low, high = wilson(successes, n)
+        assert getattr(row, name) == Rate(successes / n, low, high, n), name
+
+
+def test_rates_need_their_denominator() -> None:
+    """A judge that never fails has no fail precision; no fail labels means no TNR."""
+    row = agreement([_grade(True, (True,) * 3), _grade(True, (True,) * 3)], "tool_selection")
+    assert (row.fail_precision, row.tnr, row.kappa) == (None, None, None)
+    assert row.accuracy is not None and row.accuracy.value == 1.0
+    assert row.precision is not None and row.tpr is not None
+
+
+def test_report_has_one_block_per_graded_metric() -> None:
+    """Each metric with grades gets a block with its counts and every rate; others none."""
+    grades = [
+        _grade(True, (True,) * 3, item_id="P3-01#a"),
+        _grade(False, (True,) * 3, item_id="P3-01#b"),
     ]
-    assert [g.item_id for g in report.disagreements] == ["P3-01+swap_order_id", "P3-01#aaaa"]
+    report = _report(grades)
+    assert [a.metric for a in report.agreements] == ["tool_selection"]
     text = format_report(report)
-    assert "tool_selection v1, argument_quality v2" in text
-    assert "- tool_selection on P3-01+swap_order_id (built): label fail, verdicts pass" in text
+    assert "tool_selection (v2): 2 items (pass 1, fail 1), flips 0%, errors 0" in text
+    assert "TP 1   FN 0   TN 0   FP 1" in text
+    for name in ("accuracy", "precision", "fail precision", "TPR (recall)", "TNR", "kappa"):
+        assert f"  {name:<16} " in text
+    assert "  fail precision   n/a" in text
+    assert "argument_quality (" not in text
+
+
+def test_disagreements_by_metric_then_item_with_reasoning() -> None:
+    """Misses are listed by metric and item, with the judge's first reasoning."""
+    grades = [
+        _grade(True, (False,) * 3, item_id="P4-01#b"),
+        _grade(False, (False,) * 3, item_id="P3-01#z"),
+        _grade(True, (False,) * 3, item_id="P3-01#a"),
+        _grade(False, (True,) * 3, metric="argument_quality", item_id="P8-01#c"),
+    ]
+    report = _report(grades)
+    assert [(g.metric, g.item_id) for g in report.disagreements] == [
+        ("argument_quality", "P8-01#c"),
+        ("tool_selection", "P3-01#a"),
+        ("tool_selection", "P4-01#b"),
+    ]
+    text = format_report(report)
+    assert "- tool_selection on P3-01#a: label pass, verdicts fail fail fail" in text
     assert "reason 0" in text
-    assert len(json.loads(report.to_json())["grades"]) == 3
+    assert len(json.loads(report.to_json())["grades"]) == 4
 
 
-def test_counts_show_items_per_source_and_judge_calls() -> None:
-    """A dry run shows pass and fail labels per metric and source, and the calls it would make."""
+def test_counts_show_labels_per_metric_and_judge_calls() -> None:
+    """A dry run shows pass and fail labels per metric, and the calls it would make."""
     turn = Turn("q", "a", ())
     items = [
-        LabelledTurn("P3-01#a", "P3-01", "a", turn, {"tool_selection": Label(True, "silver")}),
+        LabelledTurn("P3-01#a", "P3-01", "a", turn, {"tool_selection": True}),
         LabelledTurn(
-            "P3-01#b",
-            "P3-01",
-            "b",
-            turn,
-            {"tool_selection": Label(False, "human", silver=True)},
-        ),
-        LabelledTurn(
-            "P3-01#a+x",
-            "P3-01",
-            "a",
-            turn,
-            {"tool_selection": Label(False, "built"), "argument_quality": Label(True, "built")},
+            "P3-01#b", "P3-01", "b", turn, {"tool_selection": False, "argument_quality": True}
         ),
     ]
     text = format_counts(items, ["tool_selection", "argument_quality"], repeats=3)
-    assert "tool_selection         silver     1     1     0" in text
-    assert "tool_selection         built      1     0     1" in text
-    assert "tool_selection         human      1     0     1" in text
-    assert "12 judge calls (3 per item and metric)" in text
-
-
-def _report_of(grades: list[Grade]) -> str:
-    """Summarise grades of ``tool_selection`` and render the report.
-
-    Args:
-        grades: The grades.
-
-    Returns:
-        The report text.
-    """
-    report = summarize(
-        grades,
-        experiment="exp",
-        judge={"provider": "openai"},
-        prompt_versions={"tool_selection": "v1"},
-        repeats=3,
-    )
-    return format_report(report)
-
-
-def test_report_has_human_rows() -> None:
-    """Human labels get their own row, so readiness can be judged on them alone."""
-    grades = [
-        _grade(True, (True,) * 3, source="silver", item_id="P3-01#a"),
-        _grade(False, (False,) * 3, source="human", item_id="P3-01#b", silver=True),
-    ]
-    report = summarize(
-        grades,
-        experiment="exp",
-        judge={},
-        prompt_versions={"tool_selection": "v1"},
-        repeats=3,
-    )
-    assert [a.source for a in report.agreements] == ["silver", "human", "all"]
-    human = agreement(grades, "tool_selection", "human")
-    assert (human.items, human.tn, human.tpr) == (1, 1, None)
-
-
-def test_report_counts_overturned_silver_labels() -> None:
-    """Human labels that kept their silver value show how often the reference was wrong."""
-    grades = [
-        _grade(False, (False,) * 3, source="human", item_id="P5-01#a", silver=True),
-        _grade(True, (True,) * 3, source="human", item_id="P5-01#b", silver=True),
-        _grade(True, (True,) * 3, source="human", item_id="P5-01#c"),
-    ]
-    text = _report_of(grades)
-    assert "Silver labels checked by a human:" in text
-    assert "- tool_selection: 2 reviewed, 1 overturned: P5-01#a" in text
-
-
-def test_report_without_human_labels_has_no_review_section() -> None:
-    """Without reviewed silver labels the review section is left out."""
-    assert "checked by a human" not in _report_of([_grade(True, (True,) * 3, source="silver")])
-
-
-def test_disagreements_list_built_then_human_then_silver() -> None:
-    """Misses are ordered by how much they say about the judge."""
-    grades = [
-        _grade(True, (False,) * 3, source="silver", item_id="P3-01#s"),
-        _grade(True, (False,) * 3, source="human", item_id="P3-01#h"),
-        _grade(False, (True,) * 3, source="built", item_id="P3-01#s+x"),
-    ]
-    report = summarize(
-        grades, experiment="exp", judge={}, prompt_versions={"tool_selection": "v1"}, repeats=3
-    )
-    assert [g.source for g in report.disagreements] == ["built", "human", "silver"]
-
-
-def test_saved_report_round_trips(tmp_path: Path) -> None:
-    """A report written with ``--out`` reads back with its experiment, metrics and grades.
-
-    Args:
-        tmp_path: Temporary directory for the report.
-    """
-    grades = [_grade(False, (False, True, False), source="human", item_id="P5-01#a", silver=True)]
-    report = summarize(
-        grades, experiment="exp", judge={}, prompt_versions={"tool_selection": "v1"}, repeats=3
-    )
-    path = tmp_path / "calibration.json"
-    path.write_text(report.to_json(), encoding="utf-8")
-    saved = load_report(path)
-    assert (saved.experiment, saved.metrics, saved.grades) == (
-        "exp",
-        ("tool_selection",),
-        (grades[0],),
-    )
-
-
-def test_old_report_is_refused(tmp_path: Path) -> None:
-    """A report from before grades recorded their run can't be queued from.
-
-    Args:
-        tmp_path: Temporary directory for the report.
-    """
-    old = {
-        "experiment": "exp",
-        "prompt_versions": {"tool_selection": "v1"},
-        "grades": [
-            {
-                "item_id": "P3-01#a",
-                "case_id": "P3-01",
-                "source": "silver",
-                "metric": "tool_selection",
-                "label": True,
-                "verdicts": [True],
-                "reasonings": ["ok"],
-                "errors": 0,
-            }
-        ],
-    }
-    path = tmp_path / "old.json"
-    path.write_text(json.dumps(old), encoding="utf-8")
-    with pytest.raises(EvalSetupError, match="run calibrate --out again"):
-        load_report(path)
+    assert "tool_selection             2     1     1" in text
+    assert "argument_quality           1     1     0" in text
+    assert "9 judge calls (3 per item and metric)" in text

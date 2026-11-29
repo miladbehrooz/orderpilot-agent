@@ -3,8 +3,7 @@
 Each judge metric has its own queue (``orderpilot-label-<metric>``) with one required
 pass/fail item (``<metric>_human``) and an optional note (``<metric>_human_note``). An
 annotator's verdict is stored as feedback on the run, which ``calibrate`` reads back as a
-human label (``labels.human_labels``). Built failures are never queued: they are not real
-runs, and their label is known by construction. See ``docs/evals.md``, section 6.
+human label (``labels.human_labels``). See ``docs/evals.md``, section 6.
 
 Queues hold runs (and threads), never dataset examples. Adding items goes through
 ``client.annotation_queues.items``, which is async even on the sync ``Client``; the older
@@ -22,13 +21,12 @@ from langsmith import Client
 from langsmith.schemas import FeedbackConfig
 from langsmith.types.annotation_queues.item_create_params import Item
 
-from evals.calibration.grading import Grade
-from evals.calibration.labels import human_key, note_key, silver_labels
+from evals.calibration.labels import human_key, note_key
 from evals.calibration.stored import StoredTurn
 
-ReviewReason = Literal["disagreement", "agreement_sample", "unlabelled_sample"]
-"""Why a run was picked: the judge disagrees with its silver label, it agrees (a sample, to
-check the agreements too), or the run has no silver label for the metric (a sample)."""
+ReviewReason = Literal["judge_fail", "sample"]
+"""Why a run was picked: the experiment's judge failed it at least once, or it is its case's
+sampled run among the rest (so the judge's passes and normal turns get checked too)."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -49,115 +47,65 @@ class ReviewPick:
 
 
 def pick_for_review(
-    grades: Sequence[Grade],
-    turns: Sequence[StoredTurn],
-    metrics: Sequence[str],
-    *,
-    agreements: int,
-    seed: int,
+    turns: Sequence[StoredTurn], metrics: Sequence[str], *, seed: int
 ) -> list[ReviewPick]:
-    """Choose the runs to label, per metric.
+    """Choose the runs to label, per metric, from the judge feedback the experiment holds.
 
-    - every run whose judge verdict differs from its silver label;
-    - up to ``agreements`` runs per silver value (pass, then fail) where the judge agrees,
-      at most one per case;
-    - one run per case among the runs with no silver label for the metric (all of
-      ``answer_correctness``).
+    - every run the experiment's judge failed: its feedback on the metric is below 1, so
+      at least one verdict was a fail (an experiment graded again holds an average);
+    - one run per case among the rest, seeded. Runs without judge feedback on the metric
+      are in this pool, so a metric the experiment never judged gets one run per case.
 
-    The pools are defined on the silver label, whether or not a human label has since
-    replaced it, and runs already labelled are dropped *after* sampling. So a second run
-    with the same seed picks the same runs and adds nothing new; to label more, raise
-    ``agreements`` or change ``seed``.
+    The experiment's verdicts may come from an older prompt version; they only decide what
+    is queued, never a label. Runs already labelled are dropped *after* sampling, so a
+    second run with the same seed picks the same runs and adds nothing new; another
+    ``seed`` draws another sample.
 
     Args:
-        grades: The grades of a calibration report; built ones are ignored.
         turns: The experiment's stored runs, with their current feedback.
         metrics: Judge metrics to pick for.
-        agreements: Agreements to sample per metric and silver value.
         seed: Seed of the samples.
 
     Returns:
-        The picks, per metric in the given order: disagreements, agreement samples, then
-        unlabelled samples. Only runs among ``turns`` are picked.
+        The picks, per metric in the given order: judge fails, then samples.
     """
-    known = {t.run_id for t in turns}
     picks: list[ReviewPick] = []
     for metric in metrics:
         labelled = {t.run_id for t in turns if human_key(metric) in t.feedback}
-        candidates = _metric_picks(grades, turns, metric, agreements, seed)
-        picks += [p for p in candidates if p.run_id in known and p.run_id not in labelled]
+        picks += [p for p in _metric_picks(turns, metric, seed) if p.run_id not in labelled]
     return picks
 
 
-def _metric_picks(
-    grades: Sequence[Grade],
-    turns: Sequence[StoredTurn],
-    metric: str,
-    agreements: int,
-    seed: int,
-) -> list[ReviewPick]:
+def _metric_picks(turns: Sequence[StoredTurn], metric: str, seed: int) -> list[ReviewPick]:
     """Choose the runs to label for one metric, labelled ones included.
 
     Args:
-        grades: The grades of a calibration report.
         turns: The experiment's stored runs.
         metric: The judge metric.
-        agreements: Agreements to sample per silver value.
-        seed: Seed of the samples.
+        seed: Seed of the sample.
 
     Returns:
-        Disagreements, agreement samples, then unlabelled samples.
+        The judge's fails by run id, then one sampled run per case among the rest.
     """
-    judged = [
-        (g, silver)
-        for g in grades
-        if g.metric == metric and g.complete and (silver := _silver_of(g)) is not None
-    ]
-    picks = [
-        ReviewPick(metric, g.run_id, g.case_id, "disagreement")
-        for g, silver in judged
-        if g.verdict != silver
-    ]
-    for value in (True, False):
-        agreed = [
-            ReviewPick(metric, g.run_id, g.case_id, "agreement_sample")
-            for g, silver in judged
-            if g.verdict == silver == value
-        ]
-        rng = random.Random(f"{seed}/{metric}/agreement/{value}")
-        picks += _one_per_case(agreed, agreements, rng)
-    unlabelled = [
-        ReviewPick(metric, t.run_id, t.case_id, "unlabelled_sample")
+    failed = sorted((t for t in turns if t.feedback.get(metric, 1.0) < 1.0), key=lambda t: t.run_id)
+    picks = [ReviewPick(metric, t.run_id, t.case_id, "judge_fail") for t in failed]
+    failed_ids = {t.run_id for t in failed}
+    rest = [
+        ReviewPick(metric, t.run_id, t.case_id, "sample")
         for t in turns
-        if metric not in silver_labels(t)
+        if t.run_id not in failed_ids
     ]
-    picks += _one_per_case(unlabelled, None, random.Random(f"{seed}/{metric}/unlabelled"))
-    return picks
+    return picks + _one_per_case(rest, random.Random(f"{seed}/{metric}/sample"))
 
 
-def _silver_of(grade: Grade) -> bool | None:
-    """Return the silver label behind a grade, whether or not a human replaced it.
-
-    Args:
-        grade: A grade.
-
-    Returns:
-        The silver label, or ``None`` for a built item or a run with only a human label.
-    """
-    return grade.label if grade.source == "silver" else grade.silver
-
-
-def _one_per_case(
-    pool: Sequence[ReviewPick], limit: int | None, rng: random.Random
-) -> list[ReviewPick]:
-    """Sample picks, at most one per case.
+def _one_per_case(pool: Sequence[ReviewPick], rng: random.Random) -> list[ReviewPick]:
+    """Sample one pick per case.
 
     The pool is sorted by run id before it is shuffled, so the sample doesn't depend on
     the order LangSmith returned the runs in.
 
     Args:
         pool: The candidates.
-        limit: Most picks to return; ``None`` for one per case.
         rng: Seeded random source.
 
     Returns:
@@ -168,8 +116,6 @@ def _one_per_case(
     cases: set[str] = set()
     sample: list[ReviewPick] = []
     for pick in shuffled:
-        if limit is not None and len(sample) >= limit:
-            break
         if pick.case_id not in cases:
             cases.add(pick.case_id)
             sample.append(pick)
