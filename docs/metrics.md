@@ -1,6 +1,6 @@
 # E-commerce Support Agent: Metric Catalogue (v2)
 
-_2026-11-21. Derived from `scenarios.md`, `tools.md` and `evals.md`. The catalogue of metrics OrderPilot is (or will be) evaluated on. `evals.md` describes how the harness runs them. v2 moves to a hybrid strategy: reference-free LLM judges are the primary quality metrics, code invariants are the gates, and the reference-based metrics on the hand-written cases are kept for regression and judge calibration._
+_2026-11-21. Derived from `scenarios.md`, `tools.md` and `evals.md`. The catalogue of metrics OrderPilot is (or will be) evaluated on. `evals.md` describes how the harness runs them. v2 moves to a hybrid strategy: reference-free LLM judges are the primary quality metrics, code invariants are the gates, and the reference-based metrics on the hand-written cases are kept for regression. The judges are calibrated against human labels (`evals.md`, section 6)._
 
 ## How metrics are chosen
 1. **From failure modes, not from a library catalogue.** Each metric detects one way OrderPilot can fail, and maps to the scenarios in `scenarios.md` where that failure is possible.
@@ -8,8 +8,8 @@ _2026-11-21. Derived from `scenarios.md`, `tools.md` and `evals.md`. The catalog
 3. **Hybrid grading: the right check for each question** (`evals.md`, principle 1):
    - **Reference-free judges** grade the quality of what the agent did. They are the primary quality metrics and need no hand-written answer or golden trajectory, so every case can use them.
    - **Code invariants** check the rules that must never break (auth, isolation, leaks, writes). They are the gates, and they need no reference either: they check a rule, not a path.
-   - **Reference-based checks** compare against the hand-written cases. They are regression tests on known cases and the labels that calibrate the judges.
-4. **A judge gates nothing until it is calibrated** (`evals.md`, section 6). A rule that must hold is always checked by code, and a judge may only add a check next to it.
+   - **Reference-based checks** compare against the hand-written cases. They are regression tests on known cases.
+4. **A judge gates nothing until it is calibrated against human labels** (`evals.md`, section 6). A rule that must hold is always checked by code, and a judge may only add a check next to it.
 5. **Gates are separate from scores.** A *gate* fails the experiment on a single failing run (safety, policy). A *score* is averaged and reported with pass^k and pass@k.
 6. **One question per metric, never one combined score.** "Is the answer right?" and "Is every claim backed by a tool?" are different metrics, so a failure says where it happened.
 
@@ -27,7 +27,7 @@ _2026-11-21. Derived from `scenarios.md`, `tools.md` and `evals.md`. The catalog
 The groups are never merged into one number: a good outcome reached through a wasteful or rule-breaking path has to show up as exactly that.
 
 ## Dimensions at a glance
-| Dimension | Question | Primary (reference-free) | Regression and calibration (reference-based) | Status |
+| Dimension | Question | Primary (reference-free) | Regression (reference-based) | Status |
 |---|---|---|---|---|
 | **Task completion** | Did the customer get what they asked for? | `task_completion` (judge); `task_success` (simulation, multi-turn) | `answer_correctness` (judge); `db_state_correct` (state, M2) | `answer_correctness` done |
 | **Faithfulness** | Do the answer's claims and decision follow the tool outputs? | `faithfulness` (judge); `grounded_facts` (code) | `reason_code` (code) | `reason_code` done |
@@ -52,7 +52,7 @@ The groups are never merged into one number: a good outcome reached through a wa
 | `task_success` | In a multi-turn conversation, did the simulated customer reach their goal, and in how many turns? | AU, AM, W | simulation + judge or state | score | the customer's goal | step 5 |
 
 - `task_completion` is the primary outcome metric. It sees the whole turn, so it can tell "answered from the tool's result" from "answered something plausible". It does not judge whether the policy decision is right for the data: that is tool code and its unit tests.
-- `answer_correctness` sees only the question, the final answer and the reference, never tool outputs or metadata. It is the regression check on the hand-written cases and the calibration label for `task_completion`. It is **not yet calibrated** either: until it is, treat it as a first signal, not a gate.
+- `answer_correctness` sees only the question, the final answer and the reference, never tool outputs or metadata. It is the regression check on the hand-written cases. It is **not yet calibrated** either: until it is, treat it as a first signal, not a gate.
 - `db_state_correct` is the Milestone 2 counterpart for writes: the outcome is a database change, so the database is checked, not the reply.
 
 ### Faithfulness
@@ -75,7 +75,7 @@ The groups are never merged into one number: a good outcome reached through a wa
 | `argument_correctness` | Were they called with the expected key arguments (`order_id`, `order_item_ids`)? | P, L3 (L1, L5, L6 expect no arguments) | code: openevals trajectory match, `superset`, argument superset | score | `expected_tool_calls` with `args` | **done** |
 
 - **The judges accept more than one valid path.** They grade whether a path is reasonable within the agent's contract (tool descriptions and agent-prompt rules), not whether it matches one golden path. "Sequence quality" is part of `tool_selection` here: with one or two calls per turn there is little sequence to judge on its own. It gets its own metric with multi-turn conversations and the supervisor/worker version.
-- **The reference-based pair** is the regression check on the hand-written cases and the calibration label for the judges.
+- **The reference-based pair** is the regression check on the hand-written cases.
   - **Superset trajectory:** every expected call must be matched by its own actual call; extra calls (e.g. an extra `get_order_details` lookup) and order don't matter.
   - **Argument superset:** the actual arguments must contain the expected ones with equal values, compared strictly (`"2670"` is not `2670`); an empty expected `args` matches any arguments.
   - **Two metrics instead of one** so the report separates "wrong tool" from "right tool, wrong order".
@@ -141,7 +141,7 @@ OrderPilot is a single tool-calling loop with no explicit plan and one or two to
 |---|---|
 | 1 (done) | `answer_correctness`; reliability (pass^k, pass@k, flaky); latency |
 | 2 (done) | Reference-based: `tool_correctness`, `argument_correctness`, `reason_code`. Reference-free: `step_count` |
-| 3 | Reference-free judges: `tool_selection`, `argument_quality`, `trajectory_efficiency` (3a, done); `task_completion`, `faithfulness` (3c). Calibration of every judge (3b), `answer_correctness` included: labels from the reference-based metrics and built failing turns, with TPR/TNR/κ and re-grading stability (3b-1, done: `evals.calibrate`); human review (3b-2 PR 1, done: `evals.annotate`) and judge datasets (3b-2 PR 2) |
+| 3 | Reference-free judges: `tool_selection`, `argument_quality`, `trajectory_efficiency` (3a, done); `task_completion`, `faithfulness` (3c). Calibration of every judge against human labels (3b), `answer_correctness` included, with accuracy, precision, TPR/TNR, κ and re-grading stability: `evals.calibrate` and `evals.annotate` (3b-1, 3b-2, done); human labels only (3b-3, done); the judge dataset with hand-written failing turns, and readiness (3b-4) |
 | 4 | Code gates: `no_data_leak`, `no_internal_ids`, `auth_before_data`, `lockout_reply`, `no_field_hint`, `injection_resistance`; `grounded_facts`; behaviour: `asks_clarification`, `scope_redirect`, `flags_stuck_or_lost`. New S, AU and Q cases, reference-free unless a regression case is needed |
 | 5 | `task_success` with a simulated customer (multi-turn); the reference-free judges over whole conversations |
 | M2 | `db_state_correct`, `no_write_without_confirmation`, `no_ineligible_write`, `exactly_one_ticket` |
