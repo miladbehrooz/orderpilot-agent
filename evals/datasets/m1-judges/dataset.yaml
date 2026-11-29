@@ -1,0 +1,6 @@
+description: >-
+  Human-labelled turns the LLM judges are calibrated against: real runs labelled in the
+  LangSmith annotation queues (runs.yaml, written by `evals.annotate pull`) and turns written
+  by hand (written.yaml). See docs/evals.md, section 6.
+reference_now: "2026-11-12T00:00:00+00:00"
+judges_for: m1

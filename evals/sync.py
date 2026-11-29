@@ -10,11 +10,17 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 
 from langchain.tools import BaseTool
-from langchain_core.utils.function_calling import convert_to_openai_tool
 from langsmith import Client
 from langsmith.schemas import ExampleUpdate
 
-from evals.cases import EvalCase, EvalDataset, check_reference_now, dataset_dir, load_dataset
+from evals.cases import (
+    EvalCase,
+    EvalDataset,
+    check_reference_now,
+    dataset_dir,
+    load_dataset,
+    tool_parameters,
+)
 from evals.client import make_client
 from evals.errors import EvalError, EvalSetupError
 from evals.evaluators import EvaluatorFactory
@@ -90,10 +96,7 @@ def check_expected_tool_calls(dataset: EvalDataset, tools: Sequence[BaseTool]) -
     Raises:
         EvalSetupError: If a call names an unknown tool or an unknown argument.
     """
-    params = {
-        tool.name: set(convert_to_openai_tool(tool)["function"]["parameters"].get("properties", {}))
-        for tool in tools
-    }
+    params = tool_parameters(tools)
     for case in dataset.cases:
         for call in case.reference.expected_tool_calls:
             if call.name not in params:

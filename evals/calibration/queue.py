@@ -210,6 +210,33 @@ def queued_run_ids(client: Client, queue_id: UUID) -> set[str]:
     return {str(run.id) for run in client.list_runs_from_annotation_queue(queue_id)}
 
 
+def read_notes(
+    client: Client, run_ids: Sequence[str], metrics: Sequence[str]
+) -> dict[tuple[str, str], str]:
+    """Return the annotators' notes on runs, per metric.
+
+    A note is free-text feedback under ``<metric>_human_note``; its text is the feedback's
+    ``value``, or its ``comment`` where a client wrote it there.
+
+    Args:
+        client: LangSmith client.
+        run_ids: The runs whose notes to read.
+        metrics: Judge metrics.
+
+    Returns:
+        ``(run id, metric)`` to the note, for each non-empty note.
+    """
+    if not run_ids:
+        return {}
+    keys = {note_key(metric): metric for metric in metrics}
+    notes: dict[tuple[str, str], str] = {}
+    for feedback in client.list_feedback(run_ids=list(run_ids), feedback_key=list(keys)):
+        text = feedback.value if isinstance(feedback.value, str) else feedback.comment
+        if feedback.run_id is not None and feedback.key in keys and text:
+            notes[(str(feedback.run_id), keys[feedback.key])] = text
+    return notes
+
+
 def add_runs(client: Client, queue_id: UUID, runs: Sequence[StoredTurn]) -> None:
     """Add runs to a queue.
 
@@ -251,4 +278,5 @@ __all__ = [
     "pick_for_review",
     "queue_name",
     "queued_run_ids",
+    "read_notes",
 ]

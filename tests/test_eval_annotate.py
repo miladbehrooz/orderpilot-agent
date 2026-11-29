@@ -6,22 +6,26 @@ No LangSmith call is made: the client is mocked (autospec for the sync methods, 
 
 import asyncio
 from datetime import UTC, datetime
+from pathlib import Path
 from uuid import uuid4
 
 import pytest
+import yaml
 from langsmith import Client
 from pytest_mock import MockerFixture, MockType
 
 from evals import annotate as annotate_module
-from evals.annotate import QueueArgs
+from evals.annotate import PullArgs, QueueArgs
 from evals.calibrate import judge_metrics
 from evals.calibration import queue as queue_module
+from evals.calibration.dataset import read_runs
 from evals.calibration.queue import (
     ReviewPick,
     ensure_feedback_configs,
     ensure_queue,
     pick_for_review,
     queued_run_ids,
+    read_notes,
 )
 from evals.calibration.stored import StoredExperiment, StoredTurn
 from evals.evaluators import EvaluatorFactory, Turn
@@ -318,3 +322,131 @@ def test_annotate_refuses_a_code_metric(
     assert annotate_module.main(argv) == 2
     assert "Not LLM-judge metrics: tool_correctness" in capsys.readouterr().err
     offline_annotate["add_runs"].assert_not_called()
+
+
+def test_parse_args_pull_defaults_to_m1_judges() -> None:
+    """``pull`` needs an experiment and writes to m1-judges unless told otherwise."""
+    assert annotate_module.parse_args(["pull", "--experiment", "exp"]) == PullArgs("exp")
+    args = annotate_module.parse_args(["pull", "--experiment", "exp", "--dataset", "x"])
+    assert isinstance(args, PullArgs)
+    assert args.dataset == "x"
+
+
+def test_read_notes_takes_the_value_or_the_comment(mocker: MockerFixture) -> None:
+    """A note's text is its value, or its comment; empty notes and other keys are dropped.
+
+    Args:
+        mocker: Pytest-mock fixture.
+    """
+    run_a, run_b = uuid4(), uuid4()
+    client = mocker.create_autospec(Client, instance=True)
+    client.list_feedback.return_value = [
+        mocker.Mock(
+            key="tool_selection_human_note", run_id=run_a, value="Wrong tool.", comment=None
+        ),
+        mocker.Mock(key="argument_quality_human_note", run_id=run_a, value=None, comment="Id."),
+        mocker.Mock(key="tool_selection_human_note", run_id=run_b, value="", comment=None),
+    ]
+    notes = read_notes(client, [str(run_a), str(run_b)], ["tool_selection", "argument_quality"])
+    assert notes == {
+        (str(run_a), "tool_selection"): "Wrong tool.",
+        (str(run_a), "argument_quality"): "Id.",
+    }
+    client.list_feedback.assert_called_once_with(
+        run_ids=[str(run_a), str(run_b)],
+        feedback_key=["tool_selection_human_note", "argument_quality_human_note"],
+    )
+    assert read_notes(client, [], ["tool_selection"]) == {}
+
+
+@pytest.fixture
+def offline_pull(
+    mocker: MockerFixture, stub_repo: StubRepository, tmp_path: Path
+) -> dict[str, MockType]:
+    """Make ``pull`` read a stub experiment and write to a judge dataset in ``tmp_path``.
+
+    The experiment has one run labelled for ``tool_selection`` and one without labels.
+
+    Args:
+        mocker: Pytest-mock fixture.
+        stub_repo: Stub repository with TODAY 2026-11-12.
+        tmp_path: Pytest temporary directory.
+
+    Returns:
+        The mocked ``read_notes`` and ``dataset_dir``.
+    """
+    judges = tmp_path / "m1-judges"
+    judges.mkdir()
+    meta = {"description": "j", "reference_now": "2026-11-12T00:00:00+00:00", "judges_for": "m1"}
+    (judges / "dataset.yaml").write_text(yaml.safe_dump(meta), encoding="utf-8")
+    labelled = "019a1f08-0b2c-7d3e-8f40-a1b2c3d4e5f6"
+    experiment = StoredExperiment(
+        name="exp",
+        reference_now="2026-11-12T00:00:00+00:00",
+        turns=(
+            _turn(labelled, feedback={"tool_selection_human": 0.0}),
+            _turn("019a1f08-0b2c-7d3e-8f40-000000000002", feedback={"tool_selection": 1.0}),
+        ),
+        contract_sha="0123456789ab",
+    )
+    mocker.patch.object(annotate_module, "make_client", autospec=True)
+    mocker.patch.object(annotate_module, "load_experiment", autospec=True, return_value=experiment)
+    mocker.patch.object(
+        annotate_module, "SqliteOrderRepository", autospec=True, return_value=stub_repo
+    )
+    return {
+        "read_notes": mocker.patch.object(
+            annotate_module,
+            "read_notes",
+            autospec=True,
+            return_value={(labelled, "tool_selection"): "No eligibility check."},
+        ),
+        "dataset_dir": mocker.patch.object(
+            annotate_module, "dataset_dir", autospec=True, return_value=judges
+        ),
+    }
+
+
+def test_pull_writes_the_labelled_runs_with_their_notes(
+    offline_pull: dict[str, MockType], capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Labelled runs land in runs.yaml with notes; a second pull updates instead of adding.
+
+    Args:
+        offline_pull: The mocked note reader and dataset directory.
+        capsys: Pytest output capture.
+    """
+    argv = ["pull", "--experiment", "exp", "--metrics", "tool_selection"]
+    assert annotate_module.main(argv) == 0
+    (_, run_ids, _) = offline_pull["read_notes"].call_args.args
+    assert run_ids == ["019a1f08-0b2c-7d3e-8f40-a1b2c3d4e5f6"]
+    (item,) = read_runs(offline_pull["dataset_dir"].return_value)
+    assert (item.item_id, item.experiment, item.agent_contract_sha) == (
+        "P4-01#a1b2c3d4e5f6",
+        "exp",
+        "0123456789ab",
+    )
+    assert item.labels["tool_selection"].verdict is False
+    assert item.labels["tool_selection"].note == "No eligibility check."
+    assert "1 items added, 0 updated from exp" in capsys.readouterr().out
+
+    assert annotate_module.main(argv) == 0
+    assert "0 items added, 1 updated from exp" in capsys.readouterr().out
+    assert len(read_runs(offline_pull["dataset_dir"].return_value)) == 1
+
+
+def test_pull_refuses_a_judge_dataset_for_another_build(
+    offline_pull: dict[str, MockType], capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Labels pulled into a dataset of another DB build would not fit its dates.
+
+    Args:
+        offline_pull: The mocked note reader and dataset directory.
+        capsys: Pytest output capture.
+    """
+    judges = offline_pull["dataset_dir"].return_value
+    meta = {"description": "j", "reference_now": "2026-01-01T00:00:00+00:00", "judges_for": "m1"}
+    (judges / "dataset.yaml").write_text(yaml.safe_dump(meta), encoding="utf-8")
+    assert annotate_module.main(["pull", "--experiment", "exp"]) == 2
+    assert "Judge dataset m1-judges was written for" in capsys.readouterr().err
+    assert not (judges / "runs.yaml").exists()

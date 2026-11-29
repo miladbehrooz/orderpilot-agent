@@ -9,6 +9,7 @@ them to LangSmith. A dataset directory holds:
   ``cases``. Each case is merged over its file's defaults before validation.
 """
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -16,6 +17,8 @@ from typing import Any, Literal
 from uuid import NAMESPACE_URL, UUID, uuid5
 
 import yaml
+from langchain.tools import BaseTool
+from langchain_core.utils.function_calling import convert_to_openai_tool
 from langsmith.schemas import ExampleCreate
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationError
 
@@ -251,6 +254,24 @@ def check_reference_now(expected: datetime | str | None, actual: datetime, *, so
         )
 
 
+def tool_parameters(tools: Sequence[BaseTool]) -> dict[str, set[str]]:
+    """Return each tool's model-facing argument names.
+
+    They come from the schema the model sees, so injected arguments such as ``runtime``
+    are not among them.
+
+    Args:
+        tools: The agent's tools (``build_tools``).
+
+    Returns:
+        Tool name to its argument names.
+    """
+    return {
+        tool.name: set(convert_to_openai_tool(tool)["function"]["parameters"].get("properties", {}))
+        for tool in tools
+    }
+
+
 def dataset_dir(name: str) -> Path:
     """Return the directory of a repo dataset.
 
@@ -263,7 +284,7 @@ def dataset_dir(name: str) -> Path:
     return Path(__file__).parent / "datasets" / name
 
 
-def _read_yaml(path: Path) -> Any:
+def read_yaml(path: Path) -> Any:
     """Parse one YAML file.
 
     Args:
@@ -295,7 +316,7 @@ def _load_cases(path: Path) -> list[EvalCase]:
             the file and the case id.
     """
     try:
-        case_file = _CaseFile.model_validate(_read_yaml(path))
+        case_file = _CaseFile.model_validate(read_yaml(path))
     except ValidationError as exc:
         raise EvalSetupError(f"{path.name}: {exc}") from exc
     cases = []
@@ -325,7 +346,7 @@ def load_dataset(directory: Path) -> EvalDataset:
     if not meta_path.is_file():
         raise EvalSetupError(f"{meta_path} not found")
     try:
-        meta = _DatasetFile.model_validate(_read_yaml(meta_path))
+        meta = _DatasetFile.model_validate(read_yaml(meta_path))
     except ValidationError as exc:
         raise EvalSetupError(f"{meta_path.name}: {exc}") from exc
 
@@ -360,4 +381,6 @@ __all__ = [
     "dataset_dir",
     "langsmith_dataset_name",
     "load_dataset",
+    "read_yaml",
+    "tool_parameters",
 ]

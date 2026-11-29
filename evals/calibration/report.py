@@ -1,4 +1,4 @@
-"""Calibration report: agreement of each judge with the human labels, and every disagreement."""
+"""Calibration report: agreement of each judge with the human labels, readiness, disagreements."""
 
 import json
 from collections.abc import Mapping, Sequence
@@ -8,6 +8,7 @@ from typing import Any
 from evals.calibration.grading import Grade
 from evals.calibration.labels import LabelledTurn
 from evals.calibration.stats import cohen_kappa, kappa_interval, wilson
+from evals.settings import eval_settings
 
 
 @dataclass(frozen=True, slots=True)
@@ -44,6 +45,19 @@ class Rate:
 
 
 @dataclass(frozen=True, slots=True)
+class Readiness:
+    """Whether a judge may gate, and the thresholds it missed.
+
+    Attributes:
+        ready: ``True`` when every threshold in ``eval_settings`` is met.
+        missed: One line per missed threshold.
+    """
+
+    ready: bool
+    missed: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class Agreement:
     """How one judge metric agrees with the human labels.
 
@@ -69,6 +83,9 @@ class Agreement:
         flip_rate: Share of items whose verdicts differed across repeats; ``None`` with a
             single verdict per item, where nothing can flip.
         errors: Grades left out because a judge call failed.
+        written_fails: Fail labels that come from turns written by hand, so a reader can
+            tell how much of TNR rests on them.
+        readiness: Whether the judge meets the thresholds to gate.
     """
 
     metric: str
@@ -86,6 +103,8 @@ class Agreement:
     kappa_ci: tuple[float, float] | None
     flip_rate: float | None
     errors: int
+    written_fails: int
+    readiness: Readiness
 
 
 @dataclass(frozen=True, slots=True)
@@ -93,7 +112,7 @@ class CalibrationReport:
     """The result of one calibration run.
 
     Attributes:
-        experiment: The stored experiment whose turns were graded.
+        dataset: The judge dataset whose turns were graded.
         judge: Judge provider, model and temperature.
         prompt_versions: Prompt version of each graded judge metric.
         repeats: Verdicts per item and metric.
@@ -101,7 +120,7 @@ class CalibrationReport:
         grades: Every grade, for ``--out`` and for review.
     """
 
-    experiment: str
+    dataset: str
     judge: Mapping[str, Any]
     prompt_versions: Mapping[str, str]
     repeats: int
@@ -145,6 +164,9 @@ def agreement(grades: Sequence[Grade], metric: str) -> Agreement:
     tn = sum(not label and not verdict for label, verdict in pairs)
     fp = sum(not label and verdict for label, verdict in pairs)
     repeated = [g for g in complete if len(g.verdicts) > 1]
+    flip_rate = sum(g.flipped for g in repeated) / len(repeated) if repeated else None
+    kappa = cohen_kappa(pairs)
+    tpr, tnr = Rate.of(tp, tp + fn), Rate.of(tn, tn + fp)
     return Agreement(
         metric=metric,
         items=len(complete),
@@ -155,19 +177,53 @@ def agreement(grades: Sequence[Grade], metric: str) -> Agreement:
         accuracy=Rate.of(tp + tn, len(complete)),
         precision=Rate.of(tp, tp + fp),
         fail_precision=Rate.of(tn, tn + fn),
-        tpr=Rate.of(tp, tp + fn),
-        tnr=Rate.of(tn, tn + fp),
-        kappa=cohen_kappa(pairs),
+        tpr=tpr,
+        tnr=tnr,
+        kappa=kappa,
         kappa_ci=kappa_interval(pairs),
-        flip_rate=sum(g.flipped for g in repeated) / len(repeated) if repeated else None,
+        flip_rate=flip_rate,
         errors=len(selected) - len(complete),
+        written_fails=sum(g.written and not g.label for g in complete),
+        readiness=readiness(kappa, tpr, tnr, flip_rate),
     )
+
+
+def readiness(
+    kappa: float | None, tpr: Rate | None, tnr: Rate | None, flip_rate: float | None
+) -> Readiness:
+    """Check a judge's agreement against the readiness thresholds in ``eval_settings``.
+
+    A number that couldn't be measured counts as missed: without fail labels there is no
+    TNR, and with one verdict per item no flip rate.
+
+    Args:
+        kappa: Cohen's kappa, or ``None`` if undefined.
+        tpr: True-positive rate, or ``None`` without pass labels.
+        tnr: True-negative rate, or ``None`` without fail labels.
+        flip_rate: Share of items whose verdicts flipped, or ``None`` with one verdict.
+
+    Returns:
+        Whether the judge is ready, and each threshold it missed.
+    """
+    floor = eval_settings.READY_RATE_LOWER_BOUND
+    missed = []
+    if kappa is None or kappa < eval_settings.READY_KAPPA:
+        shown = "n/a" if kappa is None else f"{kappa:.2f}"
+        missed.append(f"kappa {shown} < {eval_settings.READY_KAPPA}")
+    for name, rate in (("TPR", tpr), ("TNR", tnr)):
+        if rate is None or rate.low < floor:
+            shown = "n/a" if rate is None else f"{rate.low:.2f}"
+            missed.append(f"{name} lower bound {shown} < {floor}")
+    if flip_rate is None or flip_rate > eval_settings.READY_MAX_FLIP_RATE:
+        shown = "n/a" if flip_rate is None else f"{flip_rate:.0%}"
+        missed.append(f"flips {shown} > {eval_settings.READY_MAX_FLIP_RATE:.0%}")
+    return Readiness(ready=not missed, missed=tuple(missed))
 
 
 def summarize(
     grades: Sequence[Grade],
     *,
-    experiment: str,
+    dataset: str,
     judge: Mapping[str, Any],
     prompt_versions: Mapping[str, str],
     repeats: int,
@@ -176,7 +232,7 @@ def summarize(
 
     Args:
         grades: Every grade.
-        experiment: The stored experiment graded.
+        dataset: The judge dataset graded.
         judge: Judge provider, model and temperature.
         prompt_versions: Prompt version of each graded metric, in report order.
         repeats: Verdicts per item and metric.
@@ -190,7 +246,7 @@ def summarize(
         if any(g.metric == metric for g in grades)
     ]
     return CalibrationReport(
-        experiment=experiment,
+        dataset=dataset,
         judge=judge,
         prompt_versions=prompt_versions,
         repeats=repeats,
@@ -207,21 +263,22 @@ def format_report(report: CalibrationReport, reasoning_chars: int = 400) -> str:
         reasoning_chars: How much of the judge's reasoning to show per disagreement.
 
     Returns:
-        A header with the judge, one block per metric with its counts and rates, then each
-        disagreement with the judge's first reasoning.
+        A header with the judge, one block per metric with its counts, rates and readiness,
+        then each disagreement with the judge's first reasoning and the annotator's note.
     """
     judge = ", ".join(f"{k}={v}" for k, v in report.judge.items())
     lines = [
-        f"Calibration of {report.experiment}, {report.repeats} verdicts per item",
+        f"Calibration on {report.dataset}, {report.repeats} verdicts per item",
         f"judge: {judge}",
     ]
     for a in report.agreements:
         flips = "n/a" if a.flip_rate is None else f"{a.flip_rate:.0%}"
         version = report.prompt_versions.get(a.metric, "?")
+        ready = "yes" if a.readiness.ready else "no: " + "; ".join(a.readiness.missed)
         lines += [
             "",
-            f"{a.metric} ({version}): {a.items} items (pass {a.tp + a.fn}, fail {a.tn + a.fp}), "
-            f"flips {flips}, errors {a.errors}",
+            f"{a.metric} ({version}): {a.items} items (pass {a.tp + a.fn}, fail {a.tn + a.fp}, "
+            f"{a.written_fails} of them written), flips {flips}, errors {a.errors}",
             f"  {'confusion':<16} TP {a.tp}   FN {a.fn}   TN {a.tn}   FP {a.fp}",
             f"  {'accuracy':<16} {_rate(a.accuracy)}",
             f"  {'precision':<16} {_rate(a.precision)}",
@@ -229,6 +286,7 @@ def format_report(report: CalibrationReport, reasoning_chars: int = 400) -> str:
             f"  {'TPR (recall)':<16} {_rate(a.tpr)}",
             f"  {'TNR':<16} {_rate(a.tnr)}",
             f"  {'kappa':<16} {_kappa(a.kappa, a.kappa_ci)}",
+            f"  {'ready':<16} {ready}",
         ]
 
     disagreements = report.disagreements
@@ -236,11 +294,14 @@ def format_report(report: CalibrationReport, reasoning_chars: int = 400) -> str:
     for g in disagreements:
         verdicts = " ".join("pass" if v else "fail" for v in g.verdicts)
         reasoning = " ".join(g.reasonings[0].split())[:reasoning_chars]
+        written = " (written)" if g.written else ""
         lines += [
-            f"- {g.metric} on {g.item_id}: label {'pass' if g.label else 'fail'}, "
+            f"- {g.metric} on {g.item_id}{written}: label {'pass' if g.label else 'fail'}, "
             f"verdicts {verdicts}",
-            f"  {reasoning}",
+            f"  judge: {reasoning}",
         ]
+        if g.note:
+            lines.append(f"  label: {' '.join(g.note.split())}")
     return "\n".join(lines)
 
 
@@ -303,8 +364,10 @@ __all__ = [
     "Agreement",
     "CalibrationReport",
     "Rate",
+    "Readiness",
     "agreement",
     "format_counts",
     "format_report",
+    "readiness",
     "summarize",
 ]
